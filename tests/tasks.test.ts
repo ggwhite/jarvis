@@ -42,11 +42,9 @@ import {
   requestContext,
   requestTitle,
   requestsEnding,
-  boardSections,
   closeResults,
   startTurn,
   withResult,
-  withSummaryTitle,
   TOPIC_CANDIDATES,
   boardGroups,
   dropEmptyTopics,
@@ -73,7 +71,7 @@ import {
   resultAsk,
 } from '../hooks/summary'
 import type { TaskReply, TopicCandidate, TopicChoice } from '../hooks/tasks'
-import { EMPTY_TEXT, SUB_INDENT, TITLE_MIN, TOOL_MAX, isFolded, keptFolds, spinnerAt, splitLead, taskLines, taskRows, taskWindow, topicFolded, topicKey } from '../hooks/tasksView'
+import { EMPTY_TEXT, SUB_INDENT, TITLE_MIN, TOOL_MAX, isFolded, keptFolds, spinnerAt, splitLead, taskWindow, topicFolded, topicKey } from '../hooks/tasksView'
 import type { AgentBadge, OwnerMark } from '../hooks/tasksView'
 
 const ok = (r: TaskReply): JarvisTaskBoard => {
@@ -84,6 +82,10 @@ const ok = (r: TaskReply): JarvisTaskBoard => {
 // the ops run in order from an empty board, each by the main loop
 const build = (...ops: Record<string, unknown>[]): JarvisTaskBoard =>
   ops.reduce<JarvisTaskBoard>((b, op) => ok(applyTask(b, op)), EMPTY_BOARD)
+
+// the rows a board draws, and their segments alone
+const taskLines = (...args: Parameters<typeof taskWindow>) => taskWindow(...args).lines
+const taskRows = (...args: Parameters<typeof taskWindow>) => taskLines(...args).map(l => l.segs)
 
 const errorOf = (board: JarvisTaskBoard, op: Record<string, unknown>, actor?: string): string => {
   const r = applyTask(board, op, actor)
@@ -253,7 +255,7 @@ describe('task board status and order', () => {
     expect(itemStatus({ ...item, status: 'completed', subtasks: [] })).toBe('completed')
   })
 
-  test('boardSections: running and planned in the order added, done newest first', () => {
+  test('boardGroups without topics: running and planned in the order added, done newest first', () => {
     const b = build(
       { op: 'add', item: 'A' },
       { op: 'add', item: 'B', subtasks: ['b1'] },
@@ -267,10 +269,10 @@ describe('task board status and order', () => {
       { op: 'update', id: '5', status: 'in_progress' },
       { op: 'update', id: '6', status: 'completed' },
     )
-    const s = boardSections(b)
-    expect(s.running.map(i => i.title)).toEqual(['C', 'D', 'E'])
-    expect(s.planned.map(i => i.title)).toEqual(['A'])
-    expect(s.done.map(i => i.title)).toEqual(['F', 'B'])
+    const s = boardGroups(b)
+    expect(s.running.map(g => g.items[0]?.title)).toEqual(['C', 'D', 'E'])
+    expect(s.planned.map(g => g.items[0]?.title)).toEqual(['A'])
+    expect(s.done.map(g => g.items[0]?.title)).toEqual(['F', 'B'])
   })
 
   test('counts, and the text the model reads in the order added', () => {
@@ -338,7 +340,7 @@ describe('task board replies: only what a call touched', () => {
     expect(after.items.length).toBe(3)
     expect(after.items[0]).toBe(b.items[0])
     expect(after.items[1]).toBe(b.items[1])
-    expect(boardSections(after).done.map(i => i.title)).toEqual(['B', 'A'])
+    expect(boardGroups(after).done.map(g => g.items[0]?.title)).toEqual(['B', 'A'])
     expect(ok(applyTask(b, { op: 'list' }))).toBe(b)
   })
 
@@ -767,7 +769,6 @@ describe('task board window', () => {
     expect(w.lines.at(-1)?.scroll).toBe(3)
     expect(w.lines.slice(0, -1).every(l => l.scroll === undefined)).toBe(true)
     expect({ top: w.top, max: w.max }).toEqual({ top: 0, max: 8 })
-    expect(taskRows(tall(), 40, 5, owner)).toEqual(w.lines.map(l => l.segs))
   })
 
   test('in the middle: the first row says how many are above, the last how many below; each scrolls a page less one row', () => {
@@ -863,7 +864,6 @@ describe('task board folds', () => {
     ])
     expect(lines.find(l => text(l.segs).includes('C'))?.item).toBeUndefined()
     expect(lines.find(l => text(l.segs).includes('a1'))?.item).toBeUndefined()
-    expect(taskRows(board(), 40, 20, owner)).toEqual(lines.map(l => l.segs))
   })
 
   test('a fold choice hides a running item\'s subtasks and shows a done item\'s; done/total stays', () => {
@@ -891,8 +891,8 @@ describe('a partly done item', () => {
 
   test('sits in 進行中 and reads [>], with no subtask running', () => {
     const b = partial()
-    expect(boardSections(b).running.map(i => i.title)).toEqual(['A'])
-    expect(boardSections(b).planned).toEqual([])
+    expect(boardGroups(b).running.map(g => g.items[0]?.title)).toEqual(['A'])
+    expect(boardGroups(b).planned).toEqual([])
     expect(boardText(b).split('\n')[1]).toBe('[>] 1 A')
   })
 
@@ -1844,6 +1844,9 @@ describe('request topics', () => {
 describe('request summaries', () => {
   // a request sent and answered, its rid r1, at 0 and 5
   const sent = (text = '算一下 7*6', rid = 'r1') => openRequest(EMPTY_BOARD, text, undefined, 0, rid).board
+  // the same with its topic placed, so a summary can change its title alone
+  const placed = (b: JarvisTaskBoard): JarvisTaskBoard => ({ ...b, items: b.items.map(i => ({ ...i, topic: '1' })) })
+  const titled = (b: JarvisTaskBoard, rid: string, title: string) => withClassified(b, rid, title, { kind: 'new', title: '' })
   const answered = (text = '算一下 7*6', rid = 'r1') => endTurn(startTurn(sent(text, rid), 't1', text), 't1', 'answer', 5)
 
   test('lineOf keeps the first non-blank line as one line, cut with an ellipsis', () => {
@@ -1888,20 +1891,20 @@ describe('request summaries', () => {
   })
 
   test('a summary title replaces the prompt line by rid; a gone item, a blank summary or the model title stay', () => {
-    const b = sent()
-    expect(withSummaryTitle(b, 'r1', '計算 7*6').items[0]).toMatchObject({ title: '計算 7*6', titleBy: 'haiku', key: '算一下 7*6' })
-    expect(withSummaryTitle(b, 'nope', '計算')).toBe(b)
-    expect(withSummaryTitle(b, 'r1', '')).toBe(b)
+    const b = placed(sent())
+    expect(titled(b, 'r1', '計算 7*6').items[0]).toMatchObject({ title: '計算 7*6', titleBy: 'haiku', key: '算一下 7*6' })
+    expect(titled(b, 'nope', '計算')).toBe(b)
+    expect(titled(b, 'r1', '')).toBe(b)
     const renamed = ok(applyTask(b, { op: 'update', id: '1', title: '模型的標題' }))
     expect(renamed.items[0]?.titleBy).toBe('model')
-    expect(withSummaryTitle(renamed, 'r1', '計算 7*6')).toBe(renamed)
+    expect(titled(renamed, 'r1', '計算 7*6')).toBe(renamed)
   })
 
   test('a plan folded into the request keeps its title from a later summary', () => {
-    const b = startTurn(sent(), 't1', '算一下 7*6')
+    const b = startTurn(placed(sent()), 't1', '算一下 7*6')
     const folded = ok(applyTask(b, { op: 'add', item: '計畫', subtasks: ['s1'] }))
     expect(folded.items[0]).toMatchObject({ title: '計畫', titleBy: 'model' })
-    expect(withSummaryTitle(folded, 'r1', '計算')).toBe(folded)
+    expect(titled(folded, 'r1', '計算')).toBe(folded)
   })
 
   test('a result lands on its item by rid and shows in the text the model reads', () => {

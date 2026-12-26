@@ -1,4 +1,4 @@
-import type { JarvisStatus, JarvisTaskBoard, JarvisTaskItem, JarvisTaskStatus } from '../types'
+import type { JarvisStatus, JarvisSubtask, JarvisTaskBoard, JarvisTaskItem, JarvisTaskStatus } from '../types'
 import type { Seg } from './cockpit'
 import { RESULT_ICON, TASK_ICON, withIcon } from './icons'
 import { localized, t } from './i18n'
@@ -27,18 +27,16 @@ const SECTIONS = [
   ['done', 'tasks.done'],
 ] as const
 
-const ICON_COLOR: Record<JarvisTaskStatus, string> = {
-  pending: THEME.frame,
-  in_progress: THEME.accent,
-  completed: THEME.success,
-}
-
 type TitleStyle = { color: string; bold?: boolean }
+type Look = { icon: Seg; style: TitleStyle }
 
-const TITLE_STYLE: Record<JarvisTaskStatus, TitleStyle> = {
-  pending: { color: THEME.primary },
-  in_progress: { color: THEME.bright, bold: true },
-  completed: { color: THEME.frame },
+const stillLook = (icon: string, color: string, title = color): Look => ({ icon: { t: withIcon(icon, ''), color }, style: { color: title } })
+
+// a row's icon and title style while it does not run; `fresh`: just completed, lit bright
+const STILL = {
+  pending: stillLook(TASK_ICON.pending, THEME.frame, THEME.primary),
+  completed: stillLook(TASK_ICON.completed, THEME.success, THEME.frame),
+  fresh: stillLook(TASK_ICON.completed, THEME.bright),
 }
 
 // A squad member doing a subtask: how its run stands, from jarvis's record of it.
@@ -86,12 +84,11 @@ export function splitLead(segs: Seg[]): { lead: Seg[]; rest: Seg[] } {
 // The running icon: the spinner's frame at `now` and a space, as wide as a status icon.
 export const spinnerAt = (now: number): string => `${SPINNER[Math.floor(now / ANIM_MS) % SPINNER.length] ?? SPINNER[0]} `
 
-// A row's icon and title style: running spins, just completed is lit bright.
-function look(status: JarvisTaskStatus, fresh: boolean, now: number): { icon: Seg; style: TitleStyle } {
-  if (status === 'in_progress') return { icon: { t: spinnerAt(now), color: ICON_COLOR.in_progress }, style: TITLE_STYLE.in_progress }
-  if (fresh) return { icon: { t: withIcon(TASK_ICON.completed, ''), color: THEME.bright }, style: { color: THEME.bright } }
-  return { icon: { t: withIcon(TASK_ICON[status], ''), color: ICON_COLOR[status] }, style: TITLE_STYLE[status] }
-}
+// A row's icon and title style: running spins.
+const look = (status: JarvisTaskStatus, fresh: boolean, now: number): Look =>
+  status === 'in_progress'
+    ? { icon: { t: spinnerAt(now), color: THEME.accent }, style: { color: THEME.bright, bold: true } }
+    : STILL[fresh ? 'fresh' : status]
 
 const widthOf = (segs: readonly Seg[]): number => segs.reduce((n, s) => n + cellWidth(s.t), 0)
 
@@ -131,15 +128,6 @@ function taskRow(
   ]
 }
 
-// An item's right side, roomiest first: done/total and, while running, its time; the
-// time goes first.
-function itemRights(item: JarvisTaskItem, running: boolean, now: number): Seg[][] {
-  const done = item.subtasks.filter(s => s.status === 'completed').length
-  const count: Seg[] = item.subtasks.length > 0 ? [{ t: `${done}/${item.subtasks.length}`, color: THEME.frame }] : []
-  const since = running ? itemStartedAt(item) : undefined
-  return since === undefined ? [count] : [spaced([...count, time(now - since)]), count]
-}
-
 // A subtask's right side, roomiest first: its member's run and MK-N (MK-N stays last), or,
 // without a member, its own time while running.
 function subtaskRights(status: JarvisTaskStatus, startedAt: number | undefined, owner: OwnerMark | undefined, now: number): Seg[][] {
@@ -160,65 +148,68 @@ function subtaskRights(status: JarvisTaskStatus, startedAt: number | undefined, 
   return [spaced([{ t: t('member.stale'), color: THEME.error }, mk]), [mk]]
 }
 
-// A part's heading with its count, `width` cells.
-const headingRow = (label: string, n: number, width: number): Seg[] => [{ t: padCells(`${label} ${n}`, width), color: THEME.frame, bold: true }]
+// What every row of one draw is made from.
+type Draw = { width: number; owner: (agentId: string) => OwnerMark; now: number; folds: TaskFolds }
+
+// A row not built yet: a big board has far more rows than the window shows, so the rows are
+// counted first and only those in the window are built.
+type LazyRow = () => TaskLine
+
+// An item's or a topic's row: its icon and look by its status, its result, and at the right
+// done/total of its parts and, while running, the time since the first of `starts`; the time
+// goes first when cells are short.
+function headRow(
+  d: Draw,
+  indent: number,
+  title: string,
+  of: { status: JarvisTaskStatus; running: boolean; fresh: boolean; result?: string },
+  parts: readonly JarvisTaskStatus[],
+  starts: readonly (number | undefined)[],
+): Seg[] {
+  // a partly done one idle between its parts stands still: no spinner, no clock
+  const { icon, style } = look(of.status === 'in_progress' && !of.running ? 'pending' : of.status, of.fresh, d.now)
+  const done = parts.filter(s => s === 'completed').length
+  const count: Seg[] = parts.length > 0 ? [{ t: `${done}/${parts.length}`, color: THEME.frame }] : []
+  const began = of.running ? starts.filter(s => s !== undefined) : []
+  const rights = began.length === 0 ? [count] : [spaced([...count, time(d.now - Math.min(...began))]), count]
+  return taskRow(indent, icon, title, style, rights, d.width, of.result)
+}
 
 // An item's row, then its subtasks unless it is folded; the item's row carries its fold
 // when it has subtasks to fold.
-function itemLines(
-  item: JarvisTaskItem,
-  width: number,
-  owner: (agentId: string) => OwnerMark,
-  now: number,
-  folds: TaskFolds,
-  indent = 0,
-  title = item.title,
-): TaskLine[] {
-  const status = itemStatus(item)
-  const running = itemRunning(item)
-  // a partly done item idle between subtasks stands still: no spinner, no clock
-  const head = look(status === 'in_progress' && !running ? 'pending' : status, itemFresh(item, now), now)
-  const folded = isFolded(item, folds)
-  const segs = taskRow(indent, head.icon, title, head.style, itemRights(item, running, now), width, item.result ?? '')
-  const lines: TaskLine[] = [item.subtasks.length > 0 ? { segs, item: { id: item.id, folded } } : { segs }]
-  if (folded) return lines
-  for (const s of item.subtasks) {
-    const l = look(s.status, isFresh(s, now), now)
-    const who = s.agentId === undefined ? undefined : owner(s.agentId)
-    lines.push({ segs: taskRow(indent + SUB_INDENT, l.icon, s.title, l.style, subtaskRights(s.status, s.startedAt, who, now), width) })
+function itemRows(d: Draw, item: JarvisTaskItem, indent = 0, title = item.title): LazyRow[] {
+  const folded = isFolded(item, d.folds)
+  const head = (): TaskLine => {
+    const of = { status: itemStatus(item), running: itemRunning(item), fresh: itemFresh(item, d.now), result: item.result }
+    const segs = headRow(d, indent, title, of, item.subtasks.map(s => s.status), [itemStartedAt(item)])
+    return item.subtasks.length > 0 ? { segs, item: { id: item.id, folded } } : { segs }
   }
-  return lines
+  if (folded) return [head]
+  const subRow = (s: JarvisSubtask): TaskLine => {
+    const { icon, style } = look(s.status, isFresh(s, d.now), d.now)
+    const who = s.agentId === undefined ? undefined : d.owner(s.agentId)
+    return { segs: taskRow(indent + SUB_INDENT, icon, s.title, style, subtaskRights(s.status, s.startedAt, who, d.now), d.width) }
+  }
+  return [head, ...item.subtasks.map(s => () => subRow(s))]
 }
 
-// A topic's lines: its row (icon and look by the topic's status, its newest result, requests
-// done/total and, while one runs, the time since the first began), then its requests one
-// indent in unless folded. A topic of one request, or an item alone, is that item's lines,
-// under the topic's title unless the model titled the item.
-function groupLines(group: TaskGroup, width: number, owner: (agentId: string) => OwnerMark, now: number, folds: TaskFolds): TaskLine[] {
-  const topic = group.topic
-  const [only] = group.items
-  if (only !== undefined && (topic === undefined || group.items.length === 1)) {
-    const title = topic !== undefined && only.titleBy !== 'model' ? topic.title : only.title
-    return itemLines(only, width, owner, now, folds, 0, title)
+// A topic's rows: its own (by the topic's status, its newest result, requests done/total),
+// then its requests one indent in unless folded. A topic of one request, or an item alone, is
+// that item's rows, under the topic's title unless the model titled the item.
+function groupRows(d: Draw, group: TaskGroup): LazyRow[] {
+  const { topic, items } = group
+  const [only] = items
+  if (topic === undefined || items.length === 1) {
+    return only === undefined ? [] : itemRows(d, only, 0, topic !== undefined && only.titleBy !== 'model' ? topic.title : only.title)
   }
-  if (topic === undefined) return []
-  const status = groupStatus(group)
-  const running = group.items.some(itemRunning)
-  const fresh = status === 'completed' && group.items.some(i => itemFresh(i, now))
-  const head = look(status === 'in_progress' && !running ? 'pending' : status, fresh, now)
-  const done = group.items.filter(i => itemStatus(i) === 'completed').length
-  const count: Seg[] = [{ t: `${done}/${group.items.length}`, color: THEME.frame }]
-  const starts = group.items.map(itemStartedAt).filter((t): t is number => t !== undefined)
-  const since = running && starts.length > 0 ? Math.min(...starts) : undefined
-  const rights = since === undefined ? [count] : [spaced([...count, time(now - since)]), count]
-  const result = group.items.findLast(i => i.result !== undefined)?.result ?? ''
-  const folded = topicFolded(group, folds)
-  const lines: TaskLine[] = [
-    { segs: taskRow(0, head.icon, topic.title, head.style, rights, width, result), item: { id: topicKey(topic.id), folded } },
-  ]
-  if (folded) return lines
-  for (const item of group.items) lines.push(...itemLines(item, width, owner, now, folds, SUB_INDENT))
-  return lines
+  const folded = topicFolded(group, d.folds)
+  const head = (): TaskLine => {
+    const status = groupStatus(group)
+    const fresh = status === 'completed' && items.some(i => itemFresh(i, d.now))
+    const of = { status, running: items.some(itemRunning), fresh, result: items.findLast(i => i.result !== undefined)?.result }
+    return { segs: headRow(d, 0, topic.title, of, items.map(itemStatus), items.map(itemStartedAt)), item: { id: topicKey(topic.id), folded } }
+  }
+  return folded ? [head] : [head, ...items.flatMap(i => itemRows(d, i, SUB_INDENT))]
 }
 
 // The board as lines at `now` in three parts (進行中, 預計, 已完成), each under its heading,
@@ -235,61 +226,35 @@ export function taskWindow(
   top = 0,
 ): TaskWindow {
   if (room <= 0) return { lines: [], top: 0, max: 0 }
-  if (board.items.length === 0) return { lines: [{ segs: [{ t: fitCells(EMPTY_TEXT, width), color: THEME.frame }] }], top: 0, max: 0 }
+  const note = (text: string): Seg[] => [{ t: fitCells(text, width), color: THEME.frame }]
+  if (board.items.length === 0) return { lines: [{ segs: note(EMPTY_TEXT) }], top: 0, max: 0 }
+  const draw: Draw = { width, owner, now, folds }
   const parts = boardGroups(board)
-  const lines: TaskLine[] = []
-  for (const [key, label] of SECTIONS) {
+  const rows = SECTIONS.flatMap(([key, label]): LazyRow[] => {
     const groups = parts[key]
-    if (groups.length === 0) continue
-    lines.push({ segs: headingRow(t(label), groups.length, width) })
-    for (const group of groups) lines.push(...groupLines(group, width, owner, now, folds))
-  }
-  if (lines.length <= room) return { lines, top: 0, max: 0 }
-  const more = (key: 'tasks.moreRows' | 'tasks.moreAbove', n: number): Seg[] => [{ t: fitCells(t(key, { n }), width), color: THEME.frame }]
+    if (groups.length === 0) return []
+    const heading = (): TaskLine => ({ segs: [{ t: padCells(`${t(label)} ${groups.length}`, width), color: THEME.frame, bold: true }] })
+    return [heading, ...groups.flatMap(g => groupRows(draw, g))]
+  })
+  const built = (from: number, to: number): TaskLine[] => rows.slice(from, to).map(row => row())
+  if (rows.length <= room) return { lines: built(0, room), top: 0, max: 0 }
   if (room < 3) {
-    const kept = lines.slice(0, room - 1)
-    return { lines: [...kept, { segs: more('tasks.moreRows', lines.length - kept.length) }], top: 0, max: 0 }
+    return { lines: [...built(0, room - 1), { segs: note(t('tasks.moreRows', { n: rows.length - (room - 1) })) }], top: 0, max: 0 }
   }
   // at the bottom the rows under the above row run to the end
-  const max = lines.length - (room - 1)
+  const max = rows.length - (room - 1)
   const at = Math.min(max, Math.max(0, Math.floor(top)))
   // a page in the middle, less the row kept in view
   const step = Math.max(1, room - 3)
-  const body = lines.slice(at, at + room - (at > 0 ? 1 : 0) - (at < max ? 1 : 0))
-  const below = lines.length - at - body.length
+  const body = built(at, at + room - (at > 0 ? 1 : 0) - (at < max ? 1 : 0))
+  const below = rows.length - at - body.length
   return {
     lines: [
-      ...(at > 0 ? [{ segs: more('tasks.moreAbove', at), scroll: Math.max(0, at - step) }] : []),
+      ...(at > 0 ? [{ segs: note(t('tasks.moreAbove', { n: at })), scroll: Math.max(0, at - step) }] : []),
       ...body,
-      ...(below > 0 ? [{ segs: more('tasks.moreRows', below), scroll: Math.min(max, at + Math.max(1, body.length - 1)) }] : []),
+      ...(below > 0 ? [{ segs: note(t('tasks.moreRows', { n: below })), scroll: Math.min(max, at + Math.max(1, body.length - 1)) }] : []),
     ],
     top: at,
     max,
   }
-}
-
-// The window's rows alone.
-export function taskLines(
-  board: JarvisTaskBoard,
-  width: number,
-  room: number,
-  owner: (agentId: string) => OwnerMark,
-  now = 0,
-  folds: TaskFolds = {},
-  top = 0,
-): TaskLine[] {
-  return taskWindow(board, width, room, owner, now, folds, top).lines
-}
-
-// The board's lines as segments alone.
-export function taskRows(
-  board: JarvisTaskBoard,
-  width: number,
-  room: number,
-  owner: (agentId: string) => OwnerMark,
-  now = 0,
-  folds: TaskFolds = {},
-  top = 0,
-): Seg[][] {
-  return taskLines(board, width, room, owner, now, folds, top).map(l => l.segs)
 }
