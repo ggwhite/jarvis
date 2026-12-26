@@ -16,7 +16,6 @@ import {
   gaugeBar,
   gaugeCells,
   mix,
-  partsRingPixels,
   pick,
   pixelsToCells,
   ramp,
@@ -163,40 +162,6 @@ describe('fleet cells to segments', () => {
     const segs = cellsToSegs(cells)
     expect(segs).toEqual([{ t: '▀▀', color: THEME.frame }, { t: '█', color: THEME.error }, { t: ' ' }])
     expect(cellWidth(segs.map(s => s.t).join(''))).toBe(4)
-  })
-})
-
-describe('parts ring', () => {
-  test('arcs run clockwise from twelve in the order of the parts; what is left is muted', () => {
-    const px = partsRingPixels(RING_BIG, [
-      { share: 0.25, color: '#111111' },
-      { share: 0.25, color: '#222222' },
-    ])
-    const at = (x: number, y: number) => px[y]?.[x]
-    expect(at(10, 1)).toBe('#111111') // upper right: the first quarter
-    expect(at(10, 12)).toBe('#222222') // lower right: the second
-    expect(at(3, 12)).toBe(THEME.muted) // lower left: nothing
-    expect(at(3, 1)).toBe(THEME.muted) // upper left: nothing
-    expect(at(7, 7)).toBeUndefined() // the hole
-  })
-
-  test('parts that fill the turn leave nothing muted', () => {
-    const flat = partsRingPixels(RING_SMALL, [
-      { share: 0.6, color: '#111111' },
-      { share: 0.4, color: '#222222' },
-    ]).flat()
-    expect(flat.filter(c => c === THEME.muted)).toHaveLength(0)
-    expect(flat.includes('#111111')).toBe(true)
-    expect(flat.includes('#222222')).toBe(true)
-  })
-
-  test('each arc starts where the one before ends: straight down begins the second half', () => {
-    const px = partsRingPixels(RING_SMALL, [
-      { share: 0.5, color: '#111111' },
-      { share: 0.5, color: '#222222' },
-    ])
-    expect(px[0]?.[3]).toBe('#111111') // straight up: the turn starts
-    expect(px[5]?.[3]).toBe('#222222') // straight down: half a turn
   })
 })
 

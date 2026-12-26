@@ -1,5 +1,5 @@
-import type { FleetCursor, FleetFile, FleetJumpError, FleetSession, FleetView } from '../types'
-import { EMPTY_TAIL, addToday, dayKey, dayStart, emptyHours, freshFile, parsePanes, parseQuota, projectDir, resumeFrom, splitLines, tailOf, transcriptPath } from './fleet'
+import type { FleetCursor, FleetFile, FleetJumpError, FleetSession, FleetTail, FleetView } from '../types'
+import { EMPTY_TAIL, addToday, dayKey, dayStart, emptyHours, freshFile, onDay, parsePanes, parseQuota, resumeFrom, splitLines, tailOf, transcriptPath } from './fleet'
 
 // How often the fleet page asks herdr and the transcripts, while it is in view.
 export const FLEET_MS = 5000
@@ -41,9 +41,6 @@ export function withJump(view: FleetView, err: FleetJumpError | undefined): Flee
   return next
 }
 
-const subagentDir = (home: string, cwd: string, sessionId: string): string =>
-  `${home}/.claude/projects/${projectDir(cwd)}/${sessionId}/subagents`
-
 // One look at the fleet: herdr's Claude panes, each transcript and subagent transcript
 // read only when it changed (the main one's tail for the last words, the bytes added
 // since for today's use; one last written before today has no use of today to read),
@@ -62,7 +59,6 @@ export async function refreshFleet(
   const today = dayKey(now)
   const midnight = dayStart(now)
   const next: FleetCursor = {}
-  const sessions: FleetSession[] = []
   let reads = 0
   let behind = false
 
@@ -86,34 +82,30 @@ export async function refreshFleet(
     return file
   }
 
-  // a file whose size and time have not changed since `file`; a new day zeroes its count
-  const unchanged = (file: FleetFile | undefined, st: { size: number; mtimeMs: number }): FleetFile | undefined => {
-    if (!file || file.offset !== st.size || file.mtimeMs !== st.mtimeMs) return undefined
-    return file.day === today ? file : { ...file, day: today, tokens: 0, cost: 0, hourly: emptyHours() }
-  }
-
   // every file of the fleet first, then the reads handed out the longest unread first
   type Job = { path: string; size: number; mtimeMs: number; main: boolean }
   const jobs: Job[] = []
-  const plans: { base: FleetSession; path?: string; subs: string[] }[] = []
+  // `paths`: the session's transcript, then its subagents'
+  const plans: { base: FleetSession; paths: string[] }[] = []
   for (const p of panes) {
     const base: FleetSession = { ...p, stamps: [], tools: 0, todayTokens: 0, todayCost: 0, hourly: emptyHours() }
     if (p.sessionId === '' || p.cwd === '') {
-      plans.push({ base, subs: [] })
+      plans.push({ base, paths: [] })
       continue
     }
     const path = transcriptPath(io.home, p.cwd, p.sessionId)
     const st = await io.stat(path)
     if (st) jobs.push({ path, size: st.size, mtimeMs: st.mtimeMs, main: true })
     else if (cursor[path]) next[path] = cursor[path]
-    const dir = subagentDir(io.home, p.cwd, p.sessionId)
-    const subs: string[] = []
+    // the subagents' transcripts, in the folder of the session's name
+    const dir = path.replace(/\.jsonl$/, '/subagents')
+    const paths = [path]
     const entries = await io.list(dir)
     if (entries) {
       for (const e of entries) {
         if (e.kind !== 'file' || !e.name.endsWith('.jsonl')) continue
         const subPath = `${dir}/${e.name}`
-        subs.push(subPath)
+        paths.push(subPath)
         jobs.push({ path: subPath, size: e.size, mtimeMs: e.mtimeMs, main: false })
       }
     } else {
@@ -121,86 +113,61 @@ export async function refreshFleet(
       for (const [key, f] of Object.entries(cursor)) {
         if (!key.startsWith(`${dir}/`)) continue
         next[key] = f
-        subs.push(key)
+        paths.push(key)
       }
     }
-    plans.push({ base, path, subs })
+    plans.push({ base, paths })
   }
 
   const readAt = (j: Job) => cursor[j.path]?.readAt ?? 0
   for (const j of [...jobs].sort((x, y) => readAt(x) - readAt(y))) {
     const old = cursor[j.path]
-    const same = unchanged(old, j)
-    // last written before today and not yet seen today: read to its end, nothing counted
-    const quiet: FleetFile | undefined =
-      j.mtimeMs < midnight && old?.day !== today
-        ? { ...(old ?? freshFile(now)), offset: j.size, size: j.size, mtimeMs: j.mtimeMs, day: today, tokens: 0, cost: 0, hourly: emptyHours() }
-        : undefined
-    if (same) {
-      next[j.path] = settle(same, true)
-    } else if (j.main) {
-      if (reads >= MAX_READS) {
-        if (old) next[j.path] = old
-        if (old?.caughtUpDay !== today) behind = true
-        continue
-      }
+    if (old?.offset === j.size && old.mtimeMs === j.mtimeMs) {
+      next[j.path] = settle(onDay(old, today), true)
+      continue
+    }
+    if (j.main && reads >= MAX_READS) {
+      if (old) next[j.path] = old
+      if (old?.caughtUpDay !== today) behind = true
+      continue
+    }
+    const before = reads
+    let tail: FleetTail | undefined
+    let snapped = true
+    if (j.main) {
       const snap = await io.run(['tail', '-c', String(TAIL_BYTES), j.path])
       reads += 1
-      const tail = snap?.exitCode === 0 ? tailOf(splitLines(snap.stdout, j.size > TAIL_BYTES).rows, now) : (old?.tail ?? EMPTY_TAIL)
-      const snapped = snap?.exitCode === 0 && !snap.truncated
-      if (quiet) {
-        next[j.path] = settle({ ...quiet, tail, readAt: now }, snapped)
-        continue
-      }
-      const rest = await countRest(j.path, resumeFrom(old, j.size, now) ?? freshFile(now), j.size)
-      const file = { ...rest.file, size: j.size, mtimeMs: j.mtimeMs, tail, readAt: now }
-      next[j.path] = settle(file, snapped && rest.done)
-    } else if (quiet) {
-      next[j.path] = settle(quiet, true)
-    } else {
-      const before = reads
-      const rest = await countRest(j.path, resumeFrom(old, j.size, now) ?? freshFile(now), j.size)
-      const file = { ...rest.file, size: j.size, mtimeMs: j.mtimeMs, ...(reads > before ? { readAt: now } : {}) }
-      next[j.path] = settle(file, rest.done)
+      tail = snap?.exitCode === 0 ? tailOf(splitLines(snap.stdout, j.size > TAIL_BYTES).rows, now) : (old?.tail ?? EMPTY_TAIL)
+      snapped = snap?.exitCode === 0 && !snap.truncated
     }
+    // last written before today and not yet seen today: read to its end, nothing counted
+    const quiet = j.mtimeMs < midnight && old?.day !== today
+    const { file, done } = quiet
+      ? { file: { ...onDay(old ?? freshFile(now), today), offset: j.size }, done: true }
+      : await countRest(j.path, resumeFrom(old, j.size, now) ?? freshFile(now), j.size)
+    const read = { ...file, size: j.size, mtimeMs: j.mtimeMs, ...(tail ? { tail } : {}), ...(reads > before ? { readAt: now } : {}) }
+    next[j.path] = settle(read, snapped && done)
   }
 
+  // each session's use today, and the fleet's by the hour: a file two sessions share counts
+  // for both, but once in the fleet's
   const hourly = emptyHours()
   const counted = new Set<string>()
-  const addHours = (p: string | undefined) => {
-    if (p === undefined || counted.has(p)) return
-    counted.add(p)
-    const f = next[p]
-    if (!f || f.day !== today || !f.hourly) return
-    f.hourly.forEach((v, i) => {
-      hourly[i] = (hourly[i] ?? 0) + v
-    })
-  }
-  for (const { base, path, subs } of plans) {
-    addHours(path)
-    const file = path === undefined ? undefined : next[path]
-    let tokens = file && file.day === today ? file.tokens : 0
-    let cost = file && file.day === today ? file.cost : 0
-    const own = emptyHours()
-    const addOwn = (f: FleetFile | undefined) => {
-      if (!f || f.day !== today || !f.hourly) return
-      f.hourly.forEach((v, i) => {
-        own[i] = (own[i] ?? 0) + v
+  const sessions = plans.map(({ base, paths }): FleetSession => {
+    const used = { todayTokens: 0, todayCost: 0, hourly: emptyHours() }
+    for (const p of paths) {
+      const f = next[p]
+      if (f?.day !== today) continue
+      used.todayTokens += f.tokens
+      used.todayCost += f.cost
+      f.hourly?.forEach((v, h) => {
+        used.hourly[h] = (used.hourly[h] ?? 0) + v
+        if (!counted.has(p)) hourly[h] = (hourly[h] ?? 0) + v
       })
+      counted.add(p)
     }
-    addOwn(file)
-    for (const subPath of subs) {
-      addHours(subPath)
-      const sub = next[subPath]
-      addOwn(sub)
-      if (sub && sub.day === today) {
-        tokens += sub.tokens
-        cost += sub.cost
-      }
-    }
-    const used = { todayTokens: tokens, todayCost: cost, hourly: own }
-    sessions.push(file ? { ...base, ...file.tail, ...used } : { ...base, ...used })
-  }
+    return { ...base, ...next[paths[0] ?? '']?.tail, ...used }
+  })
 
   const quota = parseQuota(await io.read(`${io.home}/${LIMITS_PATH}`))
   return {

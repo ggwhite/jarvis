@@ -7,6 +7,19 @@ export type FleetPane = Pick<FleetSession, 'paneId' | 'tabId' | 'sessionId' | 't
 const obj = (v: unknown): Record<string, unknown> | undefined =>
   typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
 
+// the objects among an array's members; none when `v` is not one
+const objs = (v: unknown): Record<string, unknown>[] =>
+  Array.isArray(v) ? v.flatMap<Record<string, unknown>>(x => obj(x) ?? []) : []
+
+// `text` parsed, when it is a JSON object
+const parseObj = (text: string): Record<string, unknown> | undefined => {
+  try {
+    return obj(JSON.parse(text))
+  } catch {
+    return undefined
+  }
+}
+
 const str = (v: unknown): string => (typeof v === 'string' ? v : '')
 
 // Claude Code keeps a session's transcript in a folder named for its cwd, every character
@@ -20,7 +33,7 @@ export function transcriptPath(home: string, cwd: string, sessionId: string): st
 }
 
 export function fleetStatus(s: unknown): FleetStatus {
-  return s === 'blocked' ? 'blocked' : s === 'working' ? 'working' : 'idle'
+  return s === 'blocked' || s === 'working' ? s : 'idle'
 }
 
 export function contextPctOf(text: unknown): number | undefined {
@@ -32,29 +45,14 @@ export function contextPctOf(text: unknown): number | undefined {
 // The Claude panes of `herdr pane list`, named by `herdr workspace list`; undefined when
 // the pane list is not what herdr answers.
 export function parsePanes(paneJson: string, workspaceJson: string): FleetPane[] | undefined {
-  let panes: unknown
-  try {
-    panes = obj(obj(JSON.parse(paneJson))?.['result'])?.['panes']
-  } catch {
-    return undefined
-  }
+  const panes = obj(parseObj(paneJson)?.['result'])?.['panes']
   if (!Array.isArray(panes)) return undefined
-  const names = new Map<string, string>()
-  try {
-    const spaces = obj(obj(JSON.parse(workspaceJson))?.['result'])?.['workspaces']
-    if (Array.isArray(spaces)) {
-      for (const w of spaces) {
-        const o = obj(w)
-        if (o) names.set(str(o['workspace_id']), str(o['label']))
-      }
-    }
-  } catch {
-    // no names: the workspace ids stand
-  }
+  // a workspace without a name goes by its id
+  const spaces = objs(obj(parseObj(workspaceJson)?.['result'])?.['workspaces'])
+  const names = new Map(spaces.map(w => [str(w['workspace_id']), str(w['label'])]))
   const out: FleetPane[] = []
-  for (const p of panes) {
-    const o = obj(p)
-    if (!o || o['agent'] !== 'claude') continue
+  for (const o of objs(panes)) {
+    if (o['agent'] !== 'claude') continue
     const ctx = contextPctOf(obj(o['tokens'])?.['context'])
     const workspaceId = str(o['workspace_id'])
     out.push({
@@ -87,20 +85,9 @@ export function splitLines(text: string, dropFirst: boolean): { rows: Record<str
   const end = text.lastIndexOf('\n')
   if (end < 0) return { rows: [], bytes: 0 }
   const whole = text.slice(0, end + 1)
-  const rows: Record<string, unknown>[] = []
-  whole
-    .split('\n')
-    .slice(0, -1)
-    .forEach((line, i) => {
-      if (dropFirst && i === 0) return
-      try {
-        const o = obj(JSON.parse(line))
-        if (o) rows.push(o)
-      } catch {
-        // a broken line is skipped
-      }
-    })
-  return { rows, bytes: utf8Len(whole) }
+  const lines = whole.split('\n').slice(dropFirst ? 1 : 0, -1)
+  // a broken line is skipped
+  return { rows: lines.flatMap<Record<string, unknown>>(line => parseObj(line) ?? []), bytes: utf8Len(whole) }
 }
 
 const two = (n: number): string => String(n).padStart(2, '0')
@@ -128,11 +115,6 @@ export function emptyHours(): number[] {
   return Array.from({ length: HOURS }, () => 0)
 }
 
-const answersTool = (row: Record<string, unknown>): boolean => {
-  const c = msgOf(row)?.['content']
-  return Array.isArray(c) && c.some(b => obj(b)?.['type'] === 'tool_result')
-}
-
 // shared by every file not yet read: frozen, stamps too, so none can write into another's
 export const EMPTY_TAIL: FleetTail = Object.freeze({ stamps: Object.freeze([]) as unknown as number[], tools: 0 })
 
@@ -144,15 +126,10 @@ const tsOf = (row: Record<string, unknown>): number | undefined => {
 }
 
 const replyText = (content: unknown): string =>
-  Array.isArray(content)
-    ? content
-        .map(b => {
-          const o = obj(b)
-          return o?.['type'] === 'text' ? str(o['text']) : ''
-        })
-        .filter(x => x.trim() !== '')
-        .join('\n')
-    : ''
+  objs(content)
+    .map(b => (b['type'] === 'text' ? str(b['text']) : ''))
+    .filter(x => x.trim() !== '')
+    .join('\n')
 
 // A prompt the person typed: not a tool result, not a reminder the harness added.
 export function isHumanPrompt(row: Record<string, unknown>): boolean {
@@ -161,60 +138,42 @@ export function isHumanPrompt(row: Record<string, unknown>): boolean {
 }
 
 export function tailOf(rows: Record<string, unknown>[], now: number): FleetTail {
-  let lastUser: string | undefined
-  let lastReply: string | undefined
-  let model: string | undefined
-  let lastAt: number | undefined
-  let tool: string | undefined
-  let runSince: number | undefined
-  let tools = 0
-  const stamps: number[] = []
+  const tail: FleetTail = { stamps: [], tools: 0 }
   const seen = new Set<string>()
   const spoke = (t: number | undefined) => {
-    if (t !== undefined) lastAt = Math.max(lastAt ?? t, t)
+    if (t !== undefined) tail.lastAt = Math.max(tail.lastAt ?? t, t)
   }
   for (const row of rows) {
     const t = tsOf(row)
+    const m = msgOf(row)
     if (row['type'] === 'last-prompt' && str(row['lastPrompt']) !== '') {
-      lastUser = str(row['lastPrompt'])
+      tail.lastUser = str(row['lastPrompt'])
     } else if (isHumanPrompt(row)) {
-      lastUser = str(msgOf(row)?.['content'])
+      tail.lastUser = str(m?.['content'])
       spoke(t)
-      if (t !== undefined) runSince = t
-      tool = undefined
+      if (t !== undefined) tail.runSince = t
+      delete tail.tool
     } else if (row['type'] === 'user') {
-      if (answersTool(row)) tool = undefined
-    } else if (row['type'] === 'assistant') {
-      const m = msgOf(row)
-      if (!m) continue
+      if (objs(m?.['content']).some(b => b['type'] === 'tool_result')) delete tail.tool
+    } else if (row['type'] === 'assistant' && m) {
       const name = str(m['model'])
-      if (name !== '' && name !== '<synthetic>') model = name
+      if (name !== '' && name !== '<synthetic>') tail.model = name
       const said = replyText(m['content'])
-      if (said !== '') lastReply = said
-      const content = Array.isArray(m['content']) ? m['content'] : []
-      const uses = content.filter(b => obj(b)?.['type'] === 'tool_use')
-      tools += uses.length
-      const called = str(obj(uses.at(-1))?.['name'])
-      if (called !== '') tool = called
+      if (said !== '') tail.lastReply = said
+      const uses = objs(m['content']).filter(b => b['type'] === 'tool_use')
+      tail.tools += uses.length
+      const called = str(uses.at(-1)?.['name'])
+      if (called !== '') tail.tool = called
       spoke(t)
       // one API message is written over several lines: its time counts once
       const id = str(m['id'])
       if (t !== undefined && t <= now && now - t < BEATS * BEAT_MS && !seen.has(id)) {
         seen.add(id)
-        stamps.push(t)
+        tail.stamps.push(t)
       }
     }
   }
-  return {
-    ...(lastUser === undefined ? {} : { lastUser }),
-    ...(lastReply === undefined ? {} : { lastReply }),
-    ...(model === undefined ? {} : { model }),
-    ...(lastAt === undefined ? {} : { lastAt }),
-    ...(tool === undefined ? {} : { tool }),
-    ...(runSince === undefined ? {} : { runSince }),
-    stamps,
-    tools,
-  }
+  return tail
 }
 
 // What one assistant message cost: input + output tokens shown, cache traffic priced.
@@ -237,13 +196,16 @@ export function freshFile(now: number): FleetFile {
   return { size: 0, mtimeMs: 0, offset: 0, day: dayKey(now), tokens: 0, cost: 0, lastMsgId: '', tail: EMPTY_TAIL, hourly: emptyHours() }
 }
 
+// A file on the day `today`: its count at zero when that was another day's.
+export function onDay(file: FleetFile, today: string): FleetFile {
+  return file.day === today ? file : { ...file, day: today, tokens: 0, cost: 0, hourly: emptyHours() }
+}
+
 // Where today's count of a file goes on while it only grew: as it was on the same day,
 // at zero on a new day (what came before the offset was written before today);
 // undefined (count again from the start) for a file that shrank.
 export function resumeFrom(file: FleetFile | undefined, size: number, now: number): FleetFile | undefined {
-  if (!file || size < file.offset) return undefined
-  const today = dayKey(now)
-  return file.day === today ? file : { ...file, day: today, tokens: 0, cost: 0, hourly: emptyHours() }
+  return !file || size < file.offset ? undefined : onDay(file, dayKey(now))
 }
 
 // Adds the assistant messages of `rows` sent today, each message once though its lines
@@ -274,20 +236,12 @@ export const STALE_QUOTA_MS = 15 * 60 * 1000
 export const DECOMMISSION_MS = 24 * 60 * 60 * 1000
 export const CONTEXT_WARN = 70
 export const CONTEXT_ALERT = 90
-// A heartbeat bucket by how busy it was against the fleet's busiest: silence, then rising.
-export const BEAT_GLYPHS = ['⠀', '⣀', '⣤', '⣶', '⣿']
 
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 
 // The usagebar cache the statusLine keeps; undefined when missing or not its shape.
 export function parseQuota(text: string | undefined): FleetQuota | undefined {
-  if (text === undefined) return undefined
-  let o: Record<string, unknown> | undefined
-  try {
-    o = obj(JSON.parse(text))
-  } catch {
-    return undefined
-  }
+  const o = text === undefined ? undefined : parseObj(text)
   const fetchedAt = num(o?.['fetchedAtMs'])
   if (!o || fetchedAt === undefined) return undefined
   const win = (v: unknown): QuotaWindow | undefined => {
@@ -347,12 +301,6 @@ export function beatsOf(stamps: readonly number[], now: number): number[] {
     out[i] = (out[i] ?? 0) + 1
   }
   return out
-}
-
-export function beatLine(beats: readonly number[], max: number): string {
-  return beats
-    .map(n => (n <= 0 || max <= 0 ? BEAT_GLYPHS[0] : BEAT_GLYPHS[Math.min(4, Math.max(1, Math.ceil((n / max) * 4)))]) ?? '⠀')
-    .join('')
 }
 
 // How long ago, in one unit: 45s, 12m, 3h, 2d.
