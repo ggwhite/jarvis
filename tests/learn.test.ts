@@ -92,6 +92,21 @@ function candidateFs(): Map<string, string> {
 }
 
 describe('learn: recording', () => {
+  test("a resumed session's rows changed before its files are read keep both", async () => {
+    const mine = [row('a1', { session: 's1', at: NOW - 10 * MIN, tools: 4, doneAt: undefined }), row('a2', { session: 's1', at: NOW - 10 * MIN, tools: 7 })]
+    const io = fakeIo(new Map([[ledgerFile(HOME, TODAY, 's1'), encodeRows(mine)]]))
+    const l = createLearn(io, opts())
+    l.tool('a1', false)
+    l.finish('a1', done(), NOW)
+    l.spawn(spawnOf('a2'))
+    l.tool('a2', true)
+    await l.ready(NOW)
+    await l.flush(NOW)
+    const rows = new Map(ownRows(io).map(r => [r.id, r]))
+    expect(rows.get('a1')).toMatchObject({ tools: 5, toolErrors: 1, doneAt: NOW })
+    expect(rows.get('a2')?.tools).toBe(8)
+  })
+
   test('spawn, tool, finish produce one finished row with tokens and counts', async () => {
     const io = fakeIo()
     const l = createLearn(io, opts())

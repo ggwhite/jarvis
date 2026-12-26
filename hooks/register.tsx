@@ -56,7 +56,7 @@ import { ledgerDir } from './ledger'
 import { LESSON_TOOL, LESSON_TOOL_SPEC } from './lessons'
 import type { LessonOp, LessonsView } from './lessonsView'
 import type { RepoView } from './repoViews'
-import { change, createHeld, hydrate, patched, readBoard, readHeld, updateBoard } from './state'
+import { change, changed, createHeld, hydrate, patched, readBoard, readHeld, updateBoard } from './state'
 import { SUIT_REST_TICK_MS } from './suit'
 import {
   CLASSIFY_SYSTEM,
@@ -137,8 +137,9 @@ const keepNewest = (held: Map<string, unknown> | Set<string>, max: number): void
 
 // The small model's reply as it came, '' when there is none: refused, failed, cut off or empty.
 async function askSmall($: Pick<EngineInterface, 'model'>, system: string, prompt: string): Promise<string> {
-  const ask = { model: SUMMARY_MODEL, system, prompt, maxTokens: SUMMARY_TOKENS, effort: 'low', timeoutMs: SUMMARY_TIMEOUT_MS } as const
-  const r = await quiet(() => $.model.complete(ask))
+  const r = await quiet(() =>
+    $.model.complete({ model: SUMMARY_MODEL, system, prompt, maxTokens: SUMMARY_TOKENS, effort: 'low', timeoutMs: SUMMARY_TIMEOUT_MS }),
+  )
   return r?.isAnswered ? r.text : ''
 }
 
@@ -445,19 +446,19 @@ async function startSuit($: Pick<EngineInterface, 'clock' | 'fs' | 'process' | '
 // ---- tool calls, turns and prompts ----
 
 // The built-in task tools' calls, mirrored onto the board.
-function recordTasks(
+async function recordTasks(
   $: Pick<EngineInterface, 'state'>,
   s: Session,
   tool: string,
   input: Input,
   result: unknown,
   actor: string | undefined,
-): void {
-  if (tool === 'TodoWrite') updateBoard($, s, b => fromTodos(b, input['todos'], actor))
-  else if (tool === 'TaskUpdate') updateBoard($, s, b => fromTaskUpdate(b, input))
+): Promise<void> {
+  if (tool === 'TodoWrite') await updateBoard($, s, b => fromTodos(b, input['todos'], actor))
+  else if (tool === 'TaskUpdate') await updateBoard($, s, b => fromTaskUpdate(b, input))
   else if (tool === 'TaskCreate') {
     const created = (result as { task?: { id?: unknown } } | undefined)?.task
-    updateBoard($, s, b => fromTaskCreate(b, created?.id, input['subject'], actor))
+    await updateBoard($, s, b => fromTaskCreate(b, created?.id, input['subject'], actor))
   }
 }
 
@@ -535,7 +536,7 @@ async function resultLater(
   subtasks: readonly string[],
 ): Promise<void> {
   const result = cleanSummary(await askSmall($, SUMMARY_SYSTEM, resultAsk(prompt, answer, subtasks)), RESULT_MAX)
-  if (result !== '') updateBoard($, s, b => withResult(b, rid, result))
+  if (result !== '') await quiet(() => updateBoard($, s, b => withResult(b, rid, result)))
 }
 
 // A request item's title and topic, from one call of the small model: with no reply its prompt
@@ -545,7 +546,8 @@ async function classifyLater($: Pick<EngineInterface, 'model' | 'state'>, s: Ses
   s.lastAsk = { rid, title: requestTitle(sent) }
   const candidates: TopicCandidate[] = topicCandidates(s.tasks)
   const { title, choice } = parseClassify(await askSmall($, CLASSIFY_SYSTEM, classifyAsk(sent, candidates, before)), candidates)
-  const item = updateBoard($, s, b => withClassified(b, rid, title, choice)).items.find(i => i.rid === rid)
+  const board = await quiet(() => updateBoard($, s, b => withClassified(b, rid, title, choice)))
+  const item = board?.items.find(i => i.rid === rid)
   if (item?.topic !== undefined && s.lastAsk?.rid === rid) s.lastAsk = { rid, title: item.title, topic: item.topic }
 }
 
@@ -555,7 +557,7 @@ async function classifyLater($: Pick<EngineInterface, 'model' | 'state'>, s: Ses
 // the first row shown under the pinned title and tab bars, the last page's, is dropped with it.
 type SetUi = (to: Partial<JarvisUi> | ((u: JarvisUi) => Partial<JarvisUi>)) => void
 const setUiOf = ($: Pick<EngineInterface, 'state'>, s: Session): SetUi => to =>
-  void change($, s, 'ui', u => {
+  change($, s, 'ui', u => {
     const next = patched(u, typeof to === 'function' ? to(u) : to)
     if (next.page === u.page) return next
     s.pageWindow = undefined
@@ -749,7 +751,7 @@ export const register: Register = on => {
     resetGitPages(s.git)
     s.asks.clear()
     s.lastAsk = undefined
-    updateBoard($, s, () => EMPTY_BOARD)
+    await quiet(() => updateBoard($, s, () => EMPTY_BOARD))
     await quiet(() => update($, changes, () => []))
     // the commit tree, commit diff and stash diff pages go back to the repo list, as a diff page
     // does; the branches' gone and 只在遠端 groups fold; the 任務 page forgets its fold choices
@@ -800,17 +802,17 @@ export const register: Register = on => {
     const input = e as unknown as Input
     const now = await stampNow($)
     await hydrate($, s)
-    let reply: TaskReply = { error: tr('err.boardWrite') }
+    let reply: TaskReply | undefined
     // the subtask's agent before this call, for the learning loop's redispatch
     let prev: string | undefined
-    await quiet(() =>
+    const written = await quiet(() =>
       updateBoard($, s, b => {
         prev = b.items.flatMap(i => i.subtasks).find(x => x.id === input['id'])?.agentId
         reply = applyTask(b, input, e.agentId, now)
         return 'error' in reply ? b : reply.board
       }),
     )
-    const said = reply as TaskReply
+    const said = written === undefined || reply === undefined ? { error: tr('err.boardWrite') } : (reply as TaskReply)
     if ('error' in said) return { deny: said.error }
     const { agent, id } = input
     if (typeof agent === 'string' && agent !== '' && typeof id === 'string' && agent !== prev) s.learn?.subtask(agent, id, prev)
@@ -833,7 +835,7 @@ export const register: Register = on => {
     await hydrate($, s)
     // a main-loop call is work done for the request its turn runs; a subagent's calls are its
     // Agent call's, and the board's own tool is not work
-    if (isMain && tool !== TASK_TOOL) updateBoard($, s, markWorked)
+    if (isMain && tool !== TASK_TOOL) void quiet(() => updateBoard($, s, markWorked))
     const desc = describeCall(tool, input)
     const startedAt = await stampNow($)
     let source = MAIN_SOURCE
@@ -849,7 +851,10 @@ export const register: Register = on => {
 
     // Keys are random so a reload's calls never share one.
     const key = crypto.randomUUID()
-    if (startedAt !== undefined && !UNTRACKED.has(tool)) change($, s, 'inflight', list => [...list, { key, actor, source, tool, desc, startedAt }])
+    // on the state before the call runs, so that a reload during the call finds it there
+    if (startedAt !== undefined && !UNTRACKED.has(tool)) {
+      await quiet(() => changed($, s, 'inflight', list => [...list, { key, actor, source, tool, desc, startedAt }]))
+    }
     // the shell's directory as the Bash call starts: $.session.cwd() follows a Bash `cd` from the
     // call after it
     const shell = tool === 'Bash' ? ((await quiet(() => $.session.cwd())) ?? s.names.cwd) : s.names.cwd
@@ -885,7 +890,7 @@ export const register: Register = on => {
     if (now !== undefined) change($, s, 'main', m => ({ ...m, isRunning: true, runSince: now }))
     // a main-loop turn takes up the requests waiting for it; 2.1.295 raises turn.start for the
     // main loop alone and its input has no agentId, 2.1.300 raises it for subagents too, with one
-    if ((e as { agentId?: string }).agentId === undefined) updateBoard($, s, b => startTurn(b, e.turnId, e.text, now))
+    if ((e as { agentId?: string }).agentId === undefined) await quiet(() => updateBoard($, s, b => startTurn(b, e.turnId, e.text, now)))
     return next(e)
   })
 
@@ -902,18 +907,23 @@ export const register: Register = on => {
 
     // A turn that has ended has no call of its own left running; any still listed lost its
     // finally (a hot reload) and would hold off the stuck warning for good.
-    change($, s, 'inflight', list => (list.some(f => f.actor === actor) ? list.filter(f => f.actor !== actor) : list))
+    change($, s, 'inflight', list => list.filter(f => f.actor !== actor))
 
     // a main-loop turn's end closes its requests; an answered one gets what it came to summed up,
     // and so does each plan done since the last answered end
     if (e.agentId === undefined) {
       const answered = e.reason === 'answer' && e.answer.trim() !== ''
-      // a request that did nothing (no tool call, no plan) leaves the board before the rest
-      const kept = dropIdle(s.tasks, e.turnId)
-      const ending = answered ? requestsEnding(kept, e.turnId) : []
-      const written = updateBoard($, s, () => closeResults(endTurn(kept, e.turnId, e.reason, now), answered))
+      let ending: ReturnType<typeof requestsEnding> = []
+      const written = await quiet(() =>
+        updateBoard($, s, b => {
+          // a request that did nothing (no tool call, no plan) leaves the board before the rest
+          const kept = dropIdle(b, e.turnId)
+          ending = answered ? requestsEnding(kept, e.turnId) : []
+          return closeResults(endTurn(kept, e.turnId, e.reason, now), answered)
+        }),
+      )
       // a prompt whose item is off the board has no result left to ask about
-      for (const rid of s.asks.keys()) if (!written.items.some(i => i.rid === rid)) s.asks.delete(rid)
+      if (written) for (const rid of s.asks.keys()) if (!written.items.some(i => i.rid === rid)) s.asks.delete(rid)
       for (const r of ending) {
         void resultLater($, s, r.rid, s.asks.get(r.rid) ?? r.title, e.answer, r.subtasks)
         // a plan may open again and complete later: its prompt is kept for that result
@@ -955,17 +965,19 @@ export const register: Register = on => {
     const rid = crypto.randomUUID()
     let id: string | undefined
     if (typed) {
-      updateBoard($, s, b => {
-        const made = openRequest(b, e.text, e.turnId, now, rid)
-        id = made.id
-        return made.board
-      })
+      await quiet(() =>
+        updateBoard($, s, b => {
+          const made = openRequest(b, e.text, e.turnId, now, rid)
+          id = made.id
+          return made.board
+        }),
+      )
     }
     if (id === undefined && lessonContext.length === 0) return next(e)
     const out = await next({ ...e, context: [...(e.context ?? []), ...(id === undefined ? [] : [requestContext(id)]), ...lessonContext] })
     if (id === undefined) return out
     if (out.drop !== undefined) {
-      updateBoard($, s, b => ({ ...b, items: b.items.filter(i => i.id !== id) }))
+      await quiet(() => updateBoard($, s, b => ({ ...b, items: b.items.filter(i => i.id !== id) })))
       return out
     }
     // what entered, as another hook may have rewritten it, is all the small model sees; it sums the

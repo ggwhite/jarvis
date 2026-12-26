@@ -1147,6 +1147,18 @@ describe('task board tool', () => {
     expect(String(updated.result)).toBe(['任務看板（0/2 項目 · 細項 1/2）', '[>] 1 加看板', '  [x] 1.1 調查', '  [ ] 1.2 實作'].join('\n'))
   })
 
+  test('a board the state refuses to write is an error, not a success', async ($, on) => {
+    world(on)
+    let refusing = false
+    on('state.set', { plugin: 'jarvis', key: 'tasks' }, async (_$, e, next) => (refusing ? ({ deny: 'full' } as never) : next(e)))
+    await task($, { op: 'add', item: 'A' })
+    refusing = true
+    const lost = await task($, { op: 'add', item: 'B' })
+    expect(lost.deny).toBe('看板暫時無法寫入')
+    refusing = false
+    expect(await boardOf($)).not.toContain('B')
+  })
+
   test("a subagent's update marks the subtask its own", async ($, on) => {
     world(on)
     await task($, { op: 'add', item: 'A', subtasks: ['a1'] })

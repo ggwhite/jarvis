@@ -152,6 +152,9 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
   let retained = false
   let backfilled = false
   let loadedAt: number | undefined
+  // what changed this session's rows before the first load ended: made after it, as a resumed
+  // session's files may hold those rows already
+  let early: (() => void)[] | undefined = on ? [] : undefined
   let dirty = false
   let flushedAt = 0
   let lastPrompt = -Infinity
@@ -175,6 +178,10 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
   const write = (path: string, text: string) => safe(() => io.write(path, text), false)
   const run = (argv: string[]) => safe(() => io.run(argv), undefined)
 
+  const soon = (change: () => void): void => {
+    if (early) early.push(change)
+    else change()
+  }
   const touch = (): void => {
     dirty = true
   }
@@ -287,6 +294,9 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
     loading = safe(() => loadNow(now), false)
     const changed = await loading
     loading = undefined
+    const waited = early ?? []
+    early = undefined
+    for (const change of waited) change()
     return changed
   }
 
@@ -325,7 +335,9 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
   }
 
   const flush = async (now: number): Promise<void> => {
-    if (!on || !dirty) return
+    if (!on) return
+    if (early?.length) await load(now)
+    if (!dirty) return
     flushedAt = now
     // this session's own files are read before anything is written over them
     if (!adopted) await load(now, true)
@@ -395,7 +407,7 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
   }
 
   return {
-    spawn(s) {
+    spawn: s => soon(() => {
       if (!on || own.has(s.id)) return
       own.set(s.id, {
         v: 1,
@@ -414,17 +426,17 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
         toolErrors: 0,
       })
       touch()
-    },
+    }),
 
-    tool(id, ok) {
+    tool: (id, ok) => soon(() => {
       const r = own.get(id)
       if (!r) return
       r.tools++
       if (!ok) r.toolErrors++
       touch()
-    },
+    }),
 
-    finish(id, c, now) {
+    finish: (id, c, now) => soon(() => {
       const r = own.get(id)
       if (!r) return
       const u = c.usage ?? {}
@@ -445,9 +457,9 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
         if (v) r.verdict = v
       }
       touch()
-    },
+    }),
 
-    health(loop, stuck) {
+    health: (loop, stuck) => soon(() => {
       const add = (id: string, kind: 'loop' | 'stuck'): void => {
         const r = own.get(id)
         if (!r || r.health?.includes(kind)) return
@@ -456,17 +468,17 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
       }
       for (const id of loop) add(id, 'loop')
       for (const id of stuck) add(id, 'stuck')
-    },
+    }),
 
-    subtask(agentId, subtaskId, prevAgentId) {
+    subtask: (agentId, subtaskId, prevAgentId) => soon(() => {
       const r = own.get(agentId)
       if (!r) return
       r.subtask = subtaskId
       if (prevAgentId && prevAgentId !== agentId && own.get(prevAgentId)?.doneAt !== undefined) r.redispatchOf = prevAgentId
       touch()
-    },
+    }),
 
-    prompt(text, now) {
+    prompt: (text, now) => soon(() => {
       const since = lastPrompt
       lastPrompt = now
       if (!on || !isCorrection(text)) return
@@ -475,12 +487,12 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
         r.corrected = true
         touch()
       }
-    },
+    }),
 
     flush,
 
     due(now) {
-      return on && dirty && now - flushedAt >= FLUSH_MS
+      return on && (dirty || !!early?.length) && now - flushedAt >= FLUSH_MS
     },
 
     load,
