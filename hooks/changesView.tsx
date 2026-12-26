@@ -46,6 +46,11 @@ export type ChangeGroup = {
 
 export type ChangesView = { mode: ChangeMode; groups: ChangeGroup[]; pending: boolean; total: number }
 
+const emptyGroup = (key: string, name: string): ChangeGroup => ({ key, name, entries: [], add: 0, del: 0, pending: false })
+
+const emptyEntry = (key: string, path: string, label: string, actors: string[]): ChangeEntry =>
+  ({ key, path, label, actors, add: 0, del: 0, binary: false, pending: false })
+
 // `gone`: the changed files and repo roots no longer on disk. A file outside git that
 // is gone was scratch and is not listed; a removed repo's files are only counted.
 // The counts a group's rows show add up to the group's.
@@ -64,28 +69,28 @@ export function sessionGroups(
     if (!g) {
       const where = c.repo !== null && c.worktree === undefined ? /^(.*?)\/(?:\.claude\/worktrees|\.worktrees)\/([^/]+)/.exec(c.repo) : null
       const wtName = c.worktree ?? where?.[2]
-      if (c.repo !== null && gone.has(key)) g = { key, name: wtName !== undefined ? `worktree ${wtName}` : repoName(c.repo, names.cwd, names.home), removed: 0, entries: [], add: 0, del: 0, pending: false }
-      else {
-        const main = c.repo !== null && c.worktree !== undefined ? c.mainRepo : where?.[1] ? where[1] : undefined
-        const name = main !== undefined && wtName !== undefined ? `${repoName(main, names.cwd, names.home)} · worktree ${wtName}` : wtName !== undefined ? `worktree ${wtName}` : repoName(c.repo, names.cwd, names.home)
-        g = { key, name, entries: [], add: 0, del: 0, pending: false }
-      }
+      const own = wtName !== undefined ? `worktree ${wtName}` : repoName(c.repo, names.cwd, names.home)
+      const removed = c.repo !== null && gone.has(key)
+      const main = c.repo !== null && c.worktree !== undefined ? c.mainRepo : where?.[1] || undefined
+      const name = !removed && main !== undefined && wtName !== undefined ? `${repoName(main, names.cwd, names.home)} · ${own}` : own
+      g = { ...emptyGroup(key, name), ...(removed ? { removed: 0 } : {}) }
       groups.push(g)
     }
     if (g.removed !== undefined) {
       g.removed += 1
       continue
     }
-    const base = { key: `s:${c.path}`, path: c.path, label: relPath(c.path, c.repo, names.home), actors: c.actors }
-    if (s === undefined) g.entries.push({ ...base, add: 0, del: 0, binary: false, pending: true })
-    else if (isFailed(s)) g.entries.push({ ...base, add: 0, del: 0, binary: false, note: s.error, pending: false })
-    else if (s.binary) g.entries.push({ ...base, add: 0, del: 0, binary: true, note: t('common.binary'), pending: false })
-    else {
-      const add = s.deleted ? 0 : s.add
-      const mark = s.deleted ? t('changes.deleted') : s.vsHead ? t('changes.vsHead') : undefined
-      g.entries.push({ ...base, add, del: s.del, binary: false, ...(mark ? { mark } : {}), ...(s.deleted ? { deleted: true } : {}), pending: false })
-      g.add += add
-      g.del += s.del
+    const e: ChangeEntry = { ...emptyEntry(`s:${c.path}`, c.path, relPath(c.path, c.repo, names.home), c.actors), pending: s === undefined }
+    g.entries.push(e)
+    if (isFailed(s)) e.note = s.error
+    else if (s?.binary) Object.assign(e, { binary: true, note: t('common.binary') })
+    else if (s) {
+      if (s.deleted) Object.assign(e, { mark: t('changes.deleted'), deleted: true })
+      else if (s.vsHead) e.mark = t('changes.vsHead')
+      e.add = s.deleted ? 0 : s.add
+      e.del = s.del
+      g.add += e.add
+      g.del += e.del
     }
     g.pending = g.pending || s === undefined
   }
@@ -99,33 +104,26 @@ export function unpushedGroups(
   names: { cwd: string; home: string },
 ): ChangeGroup[] {
   return repos.map(repo => {
-    const name = repoName(repo, names.cwd, names.home)
+    const g = emptyGroup(repo, repoName(repo, names.cwd, names.home))
     const r = results.get(repo)
-    if (r === undefined) return { key: repo, name, entries: [], add: 0, del: 0, pending: true }
-    if (isFailed(r)) return { key: repo, name, error: r.error, entries: [], add: 0, del: 0, pending: false }
-    const entries: ChangeEntry[] = r.files.slice(0, MAX_LISTED).map(f => {
-      const note = f.binary ? t('common.binary') : undefined
+    if (r === undefined) return { ...g, pending: true }
+    if (isFailed(r)) return { ...g, error: r.error }
+    const entries = r.files.slice(0, MAX_LISTED).map((f): ChangeEntry => {
+      const label = `${relPath(f.path, repo, names.home)}${f.untracked ? t('changes.untracked') : ''}`
       return {
-        key: `u:${f.path}`,
-        path: f.path,
-        label: `${relPath(f.path, repo, names.home)}${f.untracked ? t('changes.untracked') : ''}`,
-        actors: list.find(c => c.path === f.path)?.actors ?? [],
+        ...emptyEntry(`u:${f.path}`, f.path, label, list.find(c => c.path === f.path)?.actors ?? []),
         add: f.add,
         del: f.del,
-        binary: f.binary,
-        ...(note ? { note } : {}),
-        pending: false,
+        ...(f.binary ? { binary: true, note: t('common.binary') } : {}),
       }
     })
     return {
-      key: repo,
-      name,
+      ...g,
       ...(r.ahead > 0 ? { ahead: r.ahead } : {}),
       ...(r.note !== undefined ? { note: r.note } : {}),
       entries,
       add: entries.reduce((n, e) => n + e.add, 0),
       del: entries.reduce((n, e) => n + e.del, 0),
-      pending: false,
     }
   })
 }

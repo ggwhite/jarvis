@@ -75,20 +75,17 @@ export function createReporter(
       if (want === sent && (want === undefined || now - sentAt < REFRESH_MS)) return
       if (now - sentAt < THROTTLE_MS) return
       busy = true
+      let ok = false
       try {
-        let ok = false
-        try {
-          ok = await run(reportArgv(paneId, want))
-        } catch {
-          ok = false
-        }
-        sent = want
-        sentAt = now
-        failures = ok ? 0 : failures + 1
-        if (failures >= MAX_FAILURES) stopped = true
-      } finally {
-        busy = false
+        ok = await run(reportArgv(paneId, want))
+      } catch {
+        // a send that throws counts as one that failed
       }
+      busy = false
+      sent = want
+      sentAt = now
+      failures = ok ? 0 : failures + 1
+      stopped = failures >= MAX_FAILURES
     },
   }
 }

@@ -27,15 +27,12 @@ export function editOf(tool: string, result: unknown): EditSeen | undefined {
   const r = result as Record<string, unknown>
   // a staged edit was held for review: the file is unchanged
   if (r['staged'] === true) return undefined
-  if (tool === 'NotebookEdit') {
-    const path = r['notebook_path']
-    if (typeof path !== 'string' || typeof r['error'] === 'string' && r['error'] !== '') return undefined
-    return { path, original: typeof r['original_file'] === 'string' ? r['original_file'] : null, created: false }
-  }
-  const path = r['filePath']
-  if (typeof path !== 'string') return undefined
-  if (tool === 'Write' && r['type'] === 'create') return { path, original: null, created: true }
-  return { path, original: typeof r['originalFile'] === 'string' ? r['originalFile'] : null, created: false }
+  const notebook = tool === 'NotebookEdit'
+  const path = r[notebook ? 'notebook_path' : 'filePath']
+  if (typeof path !== 'string' || (notebook && typeof r['error'] === 'string' && r['error'] !== '')) return undefined
+  const original = r[notebook ? 'original_file' : 'originalFile']
+  const created = tool === 'Write' && r['type'] === 'create'
+  return { path, original: !created && typeof original === 'string' ? original : null, created }
 }
 
 export function dirOf(path: string): string {
@@ -49,19 +46,15 @@ export async function repoOf(io: Pick<ChangesIo, 'stat'>, file: string, cache: M
   const walked: string[] = []
   let dir = dirOf(file)
   for (;;) {
-    const hit = cache.get(dir)
-    const found =
-      hit !== undefined
-        ? hit
-        : await (async () => {
-            const s = await io.stat(`${dir === '/' ? '' : dir}/.git`)
-            return s !== undefined && (s.kind === 'dir' || s.kind === 'file') ? dir : undefined
-          })()
-    if (hit === undefined) walked.push(dir)
+    let found = cache.get(dir)
+    if (found === undefined) {
+      walked.push(dir)
+      const s = await io.stat(`${dir === '/' ? '' : dir}/.git`)
+      if (s?.kind === 'dir' || s?.kind === 'file') found = dir
+    }
     if (found !== undefined || dir === '/') {
-      const repo = found ?? null
-      for (const d of walked) cache.set(d, repo)
-      return repo
+      for (const d of walked) cache.set(d, found ?? null)
+      return found ?? null
     }
     dir = dirOf(dir)
   }
@@ -101,11 +94,7 @@ export function noteChange(
   )
 }
 
-export function reposOf(list: readonly JarvisChange[]): string[] {
-  const out: string[] = []
-  for (const c of list) if (c.repo !== null && !out.includes(c.repo)) out.push(c.repo)
-  return out
-}
+export const reposOf = (list: readonly JarvisChange[]): string[] => [...new Set(list.flatMap(c => (c.repo === null ? [] : [c.repo])))]
 
 export function repoName(repo: string | null, cwd: string, home: string): string {
   if (repo === null) return t('changes.notGit')
@@ -125,12 +114,13 @@ export function relPath(path: string, repo: string | null, home: string): string
 export function tailCells(path: string, width: number): string {
   if (cellWidth(path) <= width) return path
   if (width <= 1) return fitCells(path, width)
-  const chars = [...path]
   let out = ''
-  for (let i = chars.length - 1; i >= 0; i -= 1) {
-    const next = `${chars[i]}${out}`
-    if (cellWidth(next) + 1 > width) break
-    out = next
+  // the ellipsis takes a cell
+  let used = 1
+  for (const ch of [...path].reverse()) {
+    used += cellWidth(ch)
+    if (used > width) break
+    out = `${ch}${out}`
   }
   return `…${out}`
 }

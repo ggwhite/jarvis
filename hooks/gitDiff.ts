@@ -24,24 +24,18 @@ export type Unpushed = { target?: string; base: string; ahead: number; files: Un
 export const isFailed = (x: unknown): x is Failed =>
   typeof x === 'object' && x !== null && typeof (x as { error?: unknown }).error === 'string'
 
-export function parseNumstat(stdout: string): NumstatRow[] {
-  return stdout.split('\n').flatMap(line => {
-    const m = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(line)
-    if (!m) return []
-    const binary = m[1] === '-'
-    return [{ path: m[3] ?? '', add: binary ? 0 : Number(m[1]), del: binary ? 0 : Number(m[2]), binary }]
-  })
+const numstatRow = (m: RegExpExecArray | null): NumstatRow[] => {
+  if (!m) return []
+  const binary = m[1] === '-'
+  return [{ path: m[3] ?? '', add: binary ? 0 : Number(m[1]), del: binary ? 0 : Number(m[2]), binary }]
 }
 
+export const parseNumstat = (stdout: string): NumstatRow[] =>
+  stdout.split('\n').flatMap(line => numstatRow(/^(\d+|-)\t(\d+|-)\t(.+)$/.exec(line)))
+
 // `diff --numstat -z --no-renames`: `add\tdel\tpath` records ended by NUL, paths unquoted
-export function parseNumstatZ(stdout: string): NumstatRow[] {
-  return stdout.split('\0').flatMap(rec => {
-    const m = /^(\d+|-)\t(\d+|-)\t(.+)$/s.exec(rec)
-    if (!m) return []
-    const binary = m[1] === '-'
-    return [{ path: m[3] ?? '', add: binary ? 0 : Number(m[1]), del: binary ? 0 : Number(m[2]), binary }]
-  })
-}
+export const parseNumstatZ = (stdout: string): NumstatRow[] =>
+  stdout.split('\0').flatMap(rec => numstatRow(/^(\d+|-)\t(\d+|-)\t(.+)$/s.exec(rec)))
 
 export function parseDiff(stdout: string): DiffRow[] {
   const rows: DiffRow[] = []
@@ -80,6 +74,25 @@ export function parseDiff(stdout: string): DiffRow[] {
 export const answered = (r: { exitCode: number; stderr: string } | undefined, differs = false): r is { exitCode: number; stdout: string; stderr: string } =>
   r !== undefined && (r.exitCode === 0 || (differs && r.exitCode === 1 && !/^(error|fatal):/m.test(r.stderr)))
 
+// what runs a command, all most of git's questions need
+export type Run = Pick<ChangesIo, 'run'>
+
+export const git = (io: Run, repo: string, ...args: string[]) => io.run([GIT, '-C', repo, ...args])
+
+// A question git answers in one line: the line trimmed, or undefined when it failed.
+export async function gitLine(io: Run, repo: string, ...args: string[]): Promise<string | undefined> {
+  const r = await git(io, repo, ...args)
+  return r?.exitCode === 0 ? r.stdout.trim() : undefined
+}
+
+export const failed = (what: string): Failed => ({ error: t('err.failed', { what }) })
+
+// the diff `argv` prints
+export async function diffOf(io: Run, argv: string[], differs = false): Promise<DiffRow[] | Failed> {
+  const r = await io.run(argv)
+  return answered(r, differs) ? parseDiff(r.stdout) : failed('git diff')
+}
+
 type Source = Pick<JarvisChange, 'path' | 'repo' | 'orig'>
 
 // what a session change is compared by: its original against the file now, or HEAD when
@@ -88,8 +101,7 @@ async function sessionArgv(io: ChangesIo, c: Source, kind: '--numstat' | '--no-c
   const deleted = (await io.stat(c.path)) === undefined
   if (c.orig === UNKNOWN) {
     if (c.repo === null) return undefined
-    const flags = kind === '--numstat' ? ['--numstat', '--no-renames'] : ['--no-color', '--no-renames']
-    return { argv: [GIT, '-C', c.repo, 'diff', ...flags, 'HEAD', '--', c.path], deleted, vsHead: true }
+    return { argv: [GIT, '-C', c.repo, 'diff', kind, '--no-renames', 'HEAD', '--', c.path], deleted, vsHead: true }
   }
   return { argv: [GIT, 'diff', '--no-index', kind, '--', c.orig, deleted ? CREATED : c.path], deleted, vsHead: false }
 }
@@ -98,25 +110,21 @@ export async function sessionStat(io: ChangesIo, c: Source): Promise<FileStat | 
   const how = await sessionArgv(io, c, '--numstat')
   if (!how) return { error: t('err.noOriginal') }
   const r = await io.run(how.argv)
-  if (!answered(r, true)) return { error: t('err.failed', { what: 'git diff' }) }
+  if (!answered(r, true)) return failed('git diff')
   const row = parseNumstat(r.stdout)[0]
   return { add: row?.add ?? 0, del: row?.del ?? 0, binary: row?.binary ?? false, deleted: how.deleted, vsHead: how.vsHead }
 }
 
 export async function sessionDiff(io: ChangesIo, c: Source): Promise<DiffRow[] | Failed> {
   const how = await sessionArgv(io, c, '--no-color')
-  if (!how) return { error: t('err.noOriginal') }
-  const r = await io.run(how.argv)
-  return answered(r, true) ? parseDiff(r.stdout) : { error: t('err.failed', { what: 'git diff' }) }
+  return how ? diffOf(io, how.argv, true) : { error: t('err.noOriginal') }
 }
 
-export async function pickTarget(io: Pick<ChangesIo, 'run'>, repo: string): Promise<string | undefined> {
-  const head = await io.run([GIT, '-C', repo, 'symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'])
-  const named = head?.exitCode === 0 ? head.stdout.trim() : ''
-  if (named !== '') return named
+export async function pickTarget(io: Run, repo: string): Promise<string | undefined> {
+  const named = await gitLine(io, repo, 'symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD')
+  if (named) return named
   for (const ref of ['origin/main', 'origin/master']) {
-    const r = await io.run([GIT, '-C', repo, 'rev-parse', '-q', '--verify', ref])
-    if (r?.exitCode === 0) return ref
+    if ((await gitLine(io, repo, 'rev-parse', '-q', '--verify', ref)) !== undefined) return ref
   }
   return undefined
 }
@@ -126,19 +134,14 @@ export async function unpushedOf(io: ChangesIo, repo: string): Promise<Unpushed 
   let base = 'HEAD'
   let note = t('err.noOrigin')
   if (target !== undefined) {
-    const mb = await io.run([GIT, '-C', repo, 'merge-base', 'HEAD', target])
-    if (mb?.exitCode === 0 && mb.stdout.trim() !== '') base = mb.stdout.trim()
+    base = (await gitLine(io, repo, 'merge-base', 'HEAD', target)) || 'HEAD'
     note = base === 'HEAD' ? t('err.mergeBase') : ''
   }
-  let ahead = 0
-  if (base !== 'HEAD') {
-    const c = await io.run([GIT, '-C', repo, 'rev-list', '--count', `${base}..HEAD`])
-    ahead = c?.exitCode === 0 ? Number(c.stdout.trim()) || 0 : 0
-  }
-  const d = await io.run([GIT, '-C', repo, 'diff', '--numstat', '-z', '--no-renames', base])
-  if (!answered(d)) return { error: t('err.failed', { what: 'git diff' }) }
+  const ahead = base === 'HEAD' ? 0 : Number(await gitLine(io, repo, 'rev-list', '--count', `${base}..HEAD`)) || 0
+  const d = await git(io, repo, 'diff', '--numstat', '-z', '--no-renames', base)
+  if (!answered(d)) return failed('git diff')
   const files: UnpushedFile[] = parseNumstatZ(d.stdout).map(f => ({ ...f, path: `${repo}/${f.path}`, untracked: false }))
-  const u = await io.run([GIT, '-C', repo, 'ls-files', '--others', '--exclude-standard', '-z'])
+  const u = await git(io, repo, 'ls-files', '--others', '--exclude-standard', '-z')
   const untracked = answered(u) ? u.stdout.split('\0').filter(s => s !== '').slice(0, MAX_UNTRACKED) : []
   for (const rel of untracked) {
     const path = `${repo}/${rel}`
@@ -154,6 +157,5 @@ export async function unpushedDiff(io: ChangesIo, repo: string, base: string, f:
   const argv = f.untracked
     ? [GIT, 'diff', '--no-index', '--no-color', '--', CREATED, f.path]
     : [GIT, '-C', repo, 'diff', '--no-color', '--no-renames', base, '--', f.path]
-  const r = await io.run(argv)
-  return answered(r, true) ? parseDiff(r.stdout) : { error: t('err.failed', { what: 'git diff' }) }
+  return diffOf(io, argv, true)
 }

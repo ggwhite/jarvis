@@ -13,19 +13,18 @@ export const SUMMARY_INPUT_MAX = 2000
 export let SUMMARY_TITLE_MAX: number
 export let RESULT_MAX: number
 export let TOPIC_TITLE_MAX: number
+export let SUMMARY_SYSTEM: string
+export let CLASSIFY_SYSTEM: string
 localized(() => {
   const en = locale() === 'en'
   SUMMARY_TITLE_MAX = en ? 40 : 20
   RESULT_MAX = en ? 80 : 40
   TOPIC_TITLE_MAX = en ? 32 : 16
+  SUMMARY_SYSTEM = t('sum.system')
+  CLASSIFY_SYSTEM = t('cls.system')
 })
 // the reply's token cap: one short line
 export const SUMMARY_TOKENS = 100
-
-export let SUMMARY_SYSTEM: string
-localized(() => {
-  SUMMARY_SYSTEM = t('sum.system')
-})
 
 // a text cut to SUMMARY_INPUT_MAX characters
 export const clipInput = (text: string): string => [...text].slice(0, SUMMARY_INPUT_MAX).join('')
@@ -80,11 +79,6 @@ export function cleanSummary(text: string, max: number): string {
   return echoesAsk(line) ? '' : cutLine(line, max)
 }
 
-export let CLASSIFY_SYSTEM: string
-localized(() => {
-  CLASSIFY_SYSTEM = t('cls.system')
-})
-
 // the request sent before this one: its title, and its topic once placed
 export type LastAsk = { title: string; topic?: string }
 
@@ -92,13 +86,8 @@ export type LastAsk = { title: string; topic?: string }
 // request before it; a short request is told to follow the one before.
 export const classifyAsk = (prompt: string, candidates: readonly TopicCandidate[], last?: LastAsk): string => {
   const topics = candidates.length === 0 ? t('cls.noTopics') : candidates.map(c => t('cls.topic', c)).join('\n')
-  const lastLine =
-    last === undefined
-      ? ''
-      : t('cls.last', {
-          title: last.title,
-          topic: last.topic !== undefined && candidates.some(c => c.id === last.topic) ? t('cls.lastTopic', { id: last.topic }) : '',
-        })
+  const lastTopic = candidates.find(c => c.id === last?.topic)
+  const lastLine = last ? t('cls.last', { title: last.title, topic: lastTopic ? t('cls.lastTopic', { id: lastTopic.id }) : '' }) : ''
   return [
     t('cls.title', { max: SUMMARY_TITLE_MAX }),
     t('cls.which'),

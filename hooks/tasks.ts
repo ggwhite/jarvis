@@ -59,12 +59,15 @@ const taskToolSpec = () =>
     isDeferred: false,
   }) as const
 
-// the board's instructions and its tool, in the current locale
+// the board's instructions and its tool, and the title of the built-in tasks' item, in the
+// current locale
 export let TASK_PROMPT: string
 export let TASK_TOOL_SPEC: ReturnType<typeof taskToolSpec>
+export let TASKS_TITLE: string
 localized(() => {
   TASK_PROMPT = taskPrompt()
   TASK_TOOL_SPEC = taskToolSpec()
+  TASKS_TITLE = t('tasks.builtin')
 })
 
 export type TaskReply = { board: JarvisTaskBoard; text: string } | { error: string }
@@ -80,10 +83,20 @@ export const titleOf = (v: unknown): string => [...str(v).replace(/\s+/g, ' ').t
 export const isStatus = (v: unknown): v is JarvisTaskStatus =>
   typeof v === 'string' && (TASK_STATUSES as readonly string[]).includes(v)
 
-export const replaceItem = (board: JarvisTaskBoard, item: JarvisTaskItem): JarvisTaskBoard => ({
-  ...board,
-  items: board.items.map(i => (i.id === item.id ? item : i)),
-})
+// The board with each item as `change` returns it; the same board when it returns every one as
+// it was, so a caller can tell that nothing changed.
+function mapItems(board: JarvisTaskBoard, change: (item: JarvisTaskItem) => JarvisTaskItem): JarvisTaskBoard {
+  const items = board.items.map(change)
+  return items.every((i, k) => i === board.items[k]) ? board : { ...board, items }
+}
+
+// The board without the items `drops` says; the same board when there is none.
+function dropItems(board: JarvisTaskBoard, drops: (item: JarvisTaskItem) => boolean): JarvisTaskBoard {
+  const items = board.items.filter(i => !drops(i))
+  return items.length === board.items.length ? board : { ...board, items }
+}
+
+const replaceItem = (board: JarvisTaskBoard, item: JarvisTaskItem): JarvisTaskBoard => mapItems(board, i => (i.id === item.id ? item : i))
 
 // A new item last on the board, numbered from `nextItem`; every way of making an item goes
 // through here. `extra` carries what the caller knows of it (status, origin, a request's key and turn). The caps are
@@ -122,13 +135,20 @@ function stamped<T extends Timed>(x: T, status: JarvisTaskStatus, now: number | 
 const notFound = (id: string): string => t('board.notFound', { id })
 
 // An item's subtasks with `titles` added after the last; a subagent's own are marked its.
-function withSubtasks(item: JarvisTaskItem, titles: readonly string[], actor: string | undefined): JarvisTaskItem {
+// `extra` carries what else the caller knows of each, in the same order.
+function withSubtasks(
+  item: JarvisTaskItem,
+  titles: readonly string[],
+  actor: string | undefined,
+  extra: readonly Partial<JarvisSubtask>[] = [],
+): JarvisTaskItem {
   const subs = titles.map(
     (title, k): JarvisSubtask => ({
       id: `${item.id}.${item.nextSub + k}`,
       title,
       status: 'pending',
       ...(actor === undefined ? {} : { agentId: actor }),
+      ...extra[k],
     }),
   )
   return { ...item, subtasks: [...item.subtasks, ...subs], nextSub: item.nextSub + titles.length }
@@ -138,26 +158,24 @@ function add(board: JarvisTaskBoard, input: Readonly<Record<string, unknown>>, a
   const raw = input['subtasks']
   const titles = Array.isArray(raw) ? raw.map(titleOf).filter(t => t !== '') : []
   const to = str(input['to'])
-  if (to !== '') {
-    const item = board.items.find(i => i.id === to)
-    if (!item) return t('board.itemNotFound', { id: to })
-    if (titles.length === 0) return t('board.toNeedsSubtasks')
-    if (item.subtasks.length + titles.length > MAX_SUBTASKS) return t('board.maxSubtasks', { max: MAX_SUBTASKS })
-    return replaceItem(board, withSubtasks(item, titles, actor))
-  }
   const title = titleOf(input['item'])
   // the request being worked on, which the main loop's plans hang on; a subagent's never do
   const current = actor === undefined ? currentRequest(board) : undefined
-  if (title === '') {
+  // the item the subtasks go under; undefined makes a new one
+  let into: JarvisTaskItem | undefined
+  if (to !== '') {
+    into = board.items.find(i => i.id === to)
+    if (!into) return t('board.itemNotFound', { id: to })
+    if (titles.length === 0) return t('board.toNeedsSubtasks')
+  } else if (title === '') {
     if (!current || titles.length === 0) return t('board.addNeeds')
-    if (current.subtasks.length + titles.length > MAX_SUBTASKS) return t('board.maxSubtasks', { max: MAX_SUBTASKS })
-    return replaceItem(board, withSubtasks(current, titles, actor))
+    into = current
+  } else if (current && current.subtasks.length === 0 && titles.length > 0) {
+    // a plan for the request being worked on folds into its item rather than standing beside it
+    into = { ...current, title, titleBy: 'model' }
   }
-  if (titles.length > MAX_SUBTASKS) return t('board.maxSubtasks', { max: MAX_SUBTASKS })
-  // a plan for the request being worked on folds into its item rather than standing beside it
-  if (current && current.subtasks.length === 0 && titles.length > 0) {
-    return replaceItem(board, withSubtasks({ ...current, title, titleBy: 'model' }, titles, actor))
-  }
+  if ((into?.subtasks.length ?? 0) + titles.length > MAX_SUBTASKS) return t('board.maxSubtasks', { max: MAX_SUBTASKS })
+  if (into) return replaceItem(board, withSubtasks(into, titles, actor))
   const roomy = makeRoom(board)
   if (roomy.items.length >= MAX_ITEMS) return t('board.maxItems', { max: MAX_ITEMS })
   return putItem(roomy, title, titles, actor)
@@ -206,8 +224,8 @@ function update(board: JarvisTaskBoard, input: Readonly<Record<string, unknown>>
 function remove(board: JarvisTaskBoard, input: Readonly<Record<string, unknown>>): JarvisTaskBoard | string {
   const id = str(input['id'])
   if (ITEM_ID.test(id)) {
-    if (!board.items.some(i => i.id === id)) return t('board.itemNotFound', { id })
-    return { ...board, items: board.items.filter(i => i.id !== id) }
+    const left = dropItems(board, i => i.id === id)
+    return left === board ? t('board.itemNotFound', { id }) : left
   }
   const found = findSub(board, id)
   if (!found) return notFound(id)
@@ -231,23 +249,21 @@ export function applyTask(board: JarvisTaskBoard, input: Readonly<Record<string,
   if (typeof next === 'string') return { error: next }
   const settled = planResults(board, next)
   const text =
-    op === 'list' ? (input['all'] === true ? boardText(settled) : openText(settled)) : changeText(board, settled, op === 'remove')
+    op === 'list' ? boardText(settled, input['all'] !== true) : changeText(board, settled, op === 'remove')
   return { board: settled, text }
 }
 
 // A request item's plan that completes drops any older result and owes a new one; one that
 // opens again (a new or reopened subtask) drops both. Every other item is left as it is.
 function planResults(before: JarvisTaskBoard, after: JarvisTaskBoard): JarvisTaskBoard {
-  const settle = (i: JarvisTaskItem): JarvisTaskItem => {
+  return mapItems(after, i => {
     const was = before.items.find(b => b.id === i.id)
     if (!isRequest(i) || i.subtasks.length === 0 || !was) return i
-    const done = itemStatus(i) === 'completed'
-    if (done === (itemStatus(was) === 'completed')) return i
+    const done = isDone(i)
+    if (done === isDone(was)) return i
     const { result: _r, resultDue: _d, ...rest } = i
     return done ? { ...rest, resultDue: true as const } : rest
-  }
-  const items = after.items.map(settle)
-  return items.every((i, k) => i === after.items[k]) ? after : { ...after, items }
+  })
 }
 
 // An item with subtasks is done when all are, running when any is running or some (not all)
@@ -260,19 +276,12 @@ export function itemStatus(item: JarvisTaskItem): JarvisTaskStatus {
   return 'pending'
 }
 
+const isDone = (item: JarvisTaskItem): boolean => itemStatus(item) === 'completed'
+
 // Whether something is actually running in an item: a subtask, or the item itself when it has
 // none. A partly done item is in_progress by status but idle between subtasks.
 export function itemRunning(item: JarvisTaskItem): boolean {
   return item.subtasks.length === 0 ? item.status === 'in_progress' : item.subtasks.some(s => s.status === 'in_progress')
-}
-
-export type BoardSections = { running: JarvisTaskItem[]; planned: JarvisTaskItem[]; done: JarvisTaskItem[] }
-
-// The board in the page's three parts: running and planned in the order added, done newest
-// first so the latest work reads first.
-export function boardSections(board: JarvisTaskBoard): BoardSections {
-  const inStatus = (s: JarvisTaskStatus) => board.items.filter(i => itemStatus(i) === s)
-  return { running: inStatus('in_progress'), planned: inStatus('pending'), done: inStatus('completed').reverse() }
 }
 
 export type BoardCounts = { items: number; itemsDone: number; subtasks: number; subtasksDone: number }
@@ -281,7 +290,7 @@ export function boardCounts(board: JarvisTaskBoard): BoardCounts {
   const subs = board.items.flatMap(i => i.subtasks)
   return {
     items: board.items.length,
-    itemsDone: board.items.filter(i => itemStatus(i) === 'completed').length,
+    itemsDone: board.items.filter(isDone).length,
     subtasks: subs.length,
     subtasksDone: subs.filter(s => s.status === 'completed').length,
   }
@@ -302,27 +311,20 @@ function itemLines(item: JarvisTaskItem, current: JarvisTaskItem | undefined): s
   ]
 }
 
-// The whole board as the model reads it, in the order added so the ids read in order; the
-// request being worked on is marked. A list with all: true answers this.
-export function boardText(board: JarvisTaskBoard): string {
+// The board as the model reads it, in the order added so the ids read in order; the request
+// being worked on is marked. `openOnly` (a list without all: true) leaves the done items out
+// and says how many; the board itself keeps every item, and the Tasks page draws them all.
+export function boardText(board: JarvisTaskBoard, openOnly = false): string {
   if (board.items.length === 0) return t('board.empty')
   const current = currentRequest(board)
-  return [headLine(board), ...board.items.flatMap(i => itemLines(i, current))].join('\n')
-}
-
-// A plain list's answer: the unfinished items with their subtasks, and how many done items it
-// left out. The board itself keeps every item; the Tasks page draws them all.
-export function openText(board: JarvisTaskBoard): string {
-  const done = board.items.filter(i => itemStatus(i) === 'completed').length
-  if (done === 0) return boardText(board)
-  const current = currentRequest(board)
-  const open = board.items.filter(i => itemStatus(i) !== 'completed')
-  return [headLine(board), ...open.flatMap(i => itemLines(i, current)), t('board.doneHidden', { n: done })].join('\n')
+  const shown = openOnly ? board.items.filter(i => !isDone(i)) : board.items
+  const hidden = board.items.length - shown.length
+  return [headLine(board), ...shown.flatMap(i => itemLines(i, current)), ...(hidden > 0 ? [t('board.doneHidden', { n: hidden })] : [])].join('\n')
 }
 
 // A change's answer: the counts, each item the change made or changed with its subtasks, and,
 // for a remove, each item it took off. An item an add dropped to make room is not named.
-export function changeText(before: JarvisTaskBoard, after: JarvisTaskBoard, removal: boolean): string {
+function changeText(before: JarvisTaskBoard, after: JarvisTaskBoard, removal: boolean): string {
   const current = currentRequest(after)
   const was = new Map(before.items.map(i => [i.id, i]))
   const kept = new Set(after.items.map(i => i.id))
@@ -350,9 +352,7 @@ export function lineOf(text: string, max: number): string {
 }
 
 // A prompt's first non-blank line as one line, cut to REQUEST_TITLE_MAX with an ellipsis.
-export function requestTitle(text: string): string {
-  return lineOf(text, REQUEST_TITLE_MAX)
-}
+export const requestTitle = (text: string): string => lineOf(text, REQUEST_TITLE_MAX)
 
 // what of a prompt.submit decides whether it is recorded
 export type RequestSubmission = { text: string; command?: unknown; isMeta?: true; origin: { kind: string } }
@@ -381,12 +381,18 @@ export function recordsRequest(e: RequestSubmission, commands: ReadonlySet<strin
 
 const isRequest = (item: JarvisTaskItem): boolean => item.origin === REQUEST_ORIGIN
 
+// a request item running by its own status
+const requestRuns = (item: JarvisTaskItem): boolean => isRequest(item) && item.status === 'in_progress'
+
+// one a main-loop turn runs: tied to the turn, not typed over it
+const turnRuns = (item: JarvisTaskItem): boolean => requestRuns(item) && item.turnId !== undefined && item.queued !== true
+
 // The board with room for one more item: at MAX_ITEMS its oldest done item goes; unchanged
 // when there is room or nothing is done.
 export function makeRoom(board: JarvisTaskBoard): JarvisTaskBoard {
   if (board.items.length < MAX_ITEMS) return board
-  const oldest = board.items.find(i => itemStatus(i) === 'completed')
-  return oldest ? { ...board, items: board.items.filter(i => i !== oldest) } : board
+  const oldest = board.items.find(isDone)
+  return dropItems(board, i => i === oldest)
 }
 
 // A request item for a prompt just sent, running from the start; `rid` is its own id, for
@@ -420,8 +426,8 @@ export function openRequest(
 // waiting, a queued request whose prompt this turn begins with (the turn before closed it)
 // runs again, tied to this turn.
 export function startTurn(board: JarvisTaskBoard, turnId: string, text: string, now?: number): JarvisTaskBoard {
-  const waiting = board.items.filter(i => isRequest(i) && i.status === 'in_progress' && i.turnId === undefined)
-  if (waiting.length > 0) return { ...board, items: board.items.map(i => (waiting.includes(i) ? { ...i, turnId } : i)) }
+  const tied = mapItems(board, i => (requestRuns(i) && i.turnId === undefined ? { ...i, turnId } : i))
+  if (tied !== board) return tied
   const key = requestTitle(text)
   const queued = key === '' ? undefined : board.items.findLast(i => isRequest(i) && i.queued === true && i.key === key)
   if (!queued) return board
@@ -433,47 +439,34 @@ export function startTurn(board: JarvisTaskBoard, turnId: string, text: string, 
 // turn answered or refused, and waits again (pending) when it was interrupted or died on an
 // error. Every other item is left as it is.
 export function endTurn(board: JarvisTaskBoard, turnId: string, reason: string, now?: number): JarvisTaskBoard {
-  const ends = (i: JarvisTaskItem) => isRequest(i) && i.turnId === turnId
-  if (!board.items.some(ends)) return board
   const status: JarvisTaskStatus = reason === 'aborted' || reason === 'error' ? 'pending' : 'completed'
-  return {
-    ...board,
-    items: board.items.map(i => {
-      if (!ends(i)) return i
-      const { turnId: _t, ...rest } = i
-      return i.status === 'in_progress' ? stamped(rest, status, now) : rest
-    }),
-  }
+  return mapItems(board, i => {
+    if (!isRequest(i) || i.turnId !== turnId) return i
+    const { turnId: _t, ...rest } = i
+    return i.status === 'in_progress' ? stamped(rest, status, now) : rest
+  })
 }
 
 // The request being worked on: the newest request item running by its own status that a
 // main-loop turn runs (not one typed over it), else the newest running by its own status.
 export function currentRequest(board: JarvisTaskBoard): JarvisTaskItem | undefined {
-  const running = (i: JarvisTaskItem) => isRequest(i) && i.status === 'in_progress'
-  return board.items.findLast(i => running(i) && i.turnId !== undefined && i.queued !== true) ?? board.items.findLast(running)
+  return board.items.findLast(turnRuns) ?? board.items.findLast(requestRuns)
 }
 
 // Whether a request item did work while its turn ran: a main-loop tool call other than the
 // board's own, or a plan of subtasks.
 export const itemWorked = (item: JarvisTaskItem): boolean => item.worked === true || item.subtasks.length > 0
 
-// A main-loop tool call other than the board's: the request items the running turn runs (tied
-// to a turn, running by their own status, not typed over it) did work. The same board when
-// none is left to mark, so a caller writes only the first time.
-export function markWorked(board: JarvisTaskBoard): JarvisTaskBoard {
-  const marks = (i: JarvisTaskItem) =>
-    isRequest(i) && i.status === 'in_progress' && i.turnId !== undefined && i.queued !== true && i.worked !== true
-  if (!board.items.some(marks)) return board
-  return { ...board, items: board.items.map(i => (marks(i) ? { ...i, worked: true as const } : i)) }
-}
+// A main-loop tool call other than the board's: the request items the running turn runs did
+// work. The same board when none is left to mark, so a caller writes only the first time.
+export const markWorked = (board: JarvisTaskBoard): JarvisTaskBoard =>
+  mapItems(board, i => (turnRuns(i) && i.worked !== true ? { ...i, worked: true } : i))
 
 // A main-loop turn ends: its request items that did no work (no tool call, no plan) leave the
 // board, whatever the reason; one typed over the turn stays, as it may yet run a turn of its
 // own. The same board when there is none.
-export function dropIdle(board: JarvisTaskBoard, turnId: string): JarvisTaskBoard {
-  const idle = (i: JarvisTaskItem) => isRequest(i) && i.turnId === turnId && i.queued !== true && !itemWorked(i)
-  return board.items.some(idle) ? { ...board, items: board.items.filter(i => !idle(i)) } : board
-}
+export const dropIdle = (board: JarvisTaskBoard, turnId: string): JarvisTaskBoard =>
+  dropItems(board, i => isRequest(i) && i.turnId === turnId && i.queued !== true && !itemWorked(i))
 
 // When an item began: its own start, else its earliest subtask's.
 export function itemStartedAt(item: JarvisTaskItem): number | undefined {
@@ -487,28 +480,16 @@ export const isFresh = (x: { status: JarvisTaskStatus; endedAt?: number }, now: 
 
 // An item done within FRESH_MS: by its own stamp, or by a subtask's.
 export function itemFresh(item: JarvisTaskItem, now: number): boolean {
-  return itemStatus(item) === 'completed' && (isFresh(item, now) || item.subtasks.some(s => isFresh(s, now)))
+  return isDone(item) && (isFresh(item, now) || item.subtasks.some(s => isFresh(s, now)))
 }
 
 // Whether the board has something that moves at `now`: running work, or work just done.
 export function boardLive(board: JarvisTaskBoard, now: number): boolean {
-  return board.items.some(
-    i => itemRunning(i) || itemFresh(i, now) || i.subtasks.some(s => s.status === 'in_progress' || isFresh(s, now)),
-  )
+  return board.items.some(i => itemRunning(i) || itemFresh(i, now) || i.subtasks.some(s => isFresh(s, now)))
 }
 
 // The note beside each recorded prompt: which item it is, and what the model may do with it.
 export const requestContext = (id: string): string => t('board.requestContext', { id })
-
-// ---- what a small model makes of a request, after the fact ----
-
-// The board with a request item's summary title, found by `rid`; unchanged when the item is
-// gone, the summary is blank, or the model has set the title itself.
-export function withSummaryTitle(board: JarvisTaskBoard, rid: string, title: string): JarvisTaskBoard {
-  const item = board.items.find(i => i.rid === rid)
-  if (!item || item.titleBy === 'model' || title === '') return board
-  return replaceItem(board, { ...item, title, titleBy: 'haiku' })
-}
 
 // ---- topics: what the person's requests are about ----
 
@@ -544,19 +525,21 @@ export function topicCandidates(board: JarvisTaskBoard): TopicCandidate[] {
 // by the time the reply lands), or a new one ('' when it named none)
 export type TopicChoice = { kind: 'join'; id: string; title: string } | { kind: 'new'; title: string }
 
-// The board with a request item's summary title and its topic, found by `rid`. A topic gone
+// The board with what a small model made of a request item, found by `rid`: its summary title,
+// unless that is blank or the model has set the title itself, and its topic. A topic gone
 // since it was offered is opened again under its title; a new one with no title takes the
 // item's. Unchanged when the item is gone; an item with a topic keeps it.
 export function withClassified(board: JarvisTaskBoard, rid: string, title: string, choice: TopicChoice): JarvisTaskBoard {
-  const titledBoard = withSummaryTitle(board, rid, title)
-  const item = titledBoard.items.find(i => i.rid === rid)
-  if (!item || item.topic !== undefined) return titledBoard
-  const topics = topicsOf(titledBoard)
-  if (choice.kind === 'join' && topics.some(t => t.id === choice.id)) return replaceItem(titledBoard, { ...item, topic: choice.id })
-  const n = titledBoard.nextTopic ?? 1
+  const found = board.items.find(i => i.rid === rid)
+  if (!found) return board
+  const item: JarvisTaskItem = found.titleBy === 'model' || title === '' ? found : { ...found, title, titleBy: 'haiku' }
+  if (item.topic !== undefined) return replaceItem(board, item)
+  const topics = topicsOf(board)
+  if (choice.kind === 'join' && topics.some(t => t.id === choice.id)) return replaceItem(board, { ...item, topic: choice.id })
+  const n = board.nextTopic ?? 1
   const id = String(n)
   return {
-    ...replaceItem(titledBoard, { ...item, topic: id }),
+    ...replaceItem(board, { ...item, topic: id }),
     topics: [...topics, { id, title: choice.title !== '' ? choice.title : item.title }],
     nextTopic: n + 1,
   }
@@ -576,28 +559,23 @@ export function groupStatus(group: TaskGroup): JarvisTaskStatus {
 // own, placed by its newest item; running and planned oldest first, done newest first.
 export function boardGroups(board: JarvisTaskBoard): BoardGroups {
   const topics = topicsOf(board)
-  const byTopic = new Map<string, TaskGroup>()
-  const placed: { group: TaskGroup; at: number }[] = []
-  board.items.forEach((item, at) => {
+  const groups = new Map<JarvisTopic | JarvisTaskItem, TaskGroup>()
+  for (const item of board.items) {
     const topic = item.topic === undefined ? undefined : topics.find(t => t.id === item.topic)
-    const known = topic === undefined ? undefined : byTopic.get(topic.id)
-    if (known) {
-      known.items.push(item)
-      const p = placed.find(x => x.group === known)
-      if (p) p.at = at
-      return
-    }
-    const group: TaskGroup = topic === undefined ? { items: [item] } : { topic, items: [item] }
-    if (topic !== undefined) byTopic.set(topic.id, group)
-    placed.push({ group, at })
-  })
-  const ordered = placed.sort((a, b) => a.at - b.at).map(p => p.group)
-  const inStatus = (s: JarvisTaskStatus) => ordered.filter(g => groupStatus(g) === s)
-  return { running: inStatus('in_progress'), planned: inStatus('pending'), done: inStatus('completed').reverse() }
+    const key = topic ?? item
+    const group = groups.get(key) ?? { ...(topic ? { topic } : {}), items: [] }
+    group.items.push(item)
+    // put in again, a topic moves to its newest item's place
+    groups.delete(key)
+    groups.set(key, group)
+  }
+  const parts: Record<JarvisTaskStatus, TaskGroup[]> = { in_progress: [], pending: [], completed: [] }
+  for (const group of groups.values()) parts[groupStatus(group)].push(group)
+  return { running: parts.in_progress, planned: parts.pending, done: parts.completed.reverse() }
 }
 
 // a request item with a plan not yet done: no result stands beside it
-const planOpen = (i: JarvisTaskItem): boolean => i.subtasks.length > 0 && itemStatus(i) !== 'completed'
+const planOpen = (i: JarvisTaskItem): boolean => i.subtasks.length > 0 && !isDone(i)
 
 // The board with what a request item's turn came to, found by `rid`; unchanged when the item
 // is gone, the result blank, or its plan open again.
@@ -624,26 +602,26 @@ export function requestsEnding(board: JarvisTaskBoard, turnId: string): { rid: s
 // A main-loop turn ends: request items with an open plan lose any result; an answered end
 // (`answered`) takes the results owed, as it asks for them. The same board when nothing changes.
 export function closeResults(board: JarvisTaskBoard, answered: boolean): JarvisTaskBoard {
-  const closes = (i: JarvisTaskItem) => isRequest(i) && ((planOpen(i) && i.result !== undefined) || (answered && i.resultDue === true))
-  if (!board.items.some(closes)) return board
-  return {
-    ...board,
-    items: board.items.map(i => {
-      if (!closes(i)) return i
-      const { result, resultDue: _d, ...rest } = i
-      return planOpen(i) || result === undefined ? rest : { ...rest, result }
-    }),
-  }
+  return mapItems(board, i => {
+    const open = planOpen(i)
+    if (!isRequest(i) || !((open && i.result !== undefined) || (answered && i.resultDue === true))) return i
+    const { result, resultDue: _d, ...rest } = i
+    return open || result === undefined ? rest : { ...rest, result }
+  })
 }
 
 // ---- the built-in task tools, mirrored when the session has them ----
 
 export const TODO_TITLE = 'TodoWrite'
 export const TASKS_ORIGIN = 'tasks'
-export let TASKS_TITLE: string
-localized(() => {
-  TASKS_TITLE = t('tasks.builtin')
-})
+
+// The board with its item of `origin` as `change` makes it, added under `title` when there is
+// none; the same board when it is full or `change` leaves the item as it was.
+function mirror(board: JarvisTaskBoard, origin: string, title: string, change: (item: JarvisTaskItem) => JarvisTaskItem): JarvisTaskBoard {
+  const known = board.items.some(i => i.origin === origin)
+  if (!known && board.items.length >= MAX_ITEMS) return board
+  return mapItems(known ? board : putItem(board, title, [], undefined, { origin }), i => (i.origin === origin ? change(i) : i))
+}
 
 // TodoWrite's whole list, one item per actor: each call replaces its subtasks (numbered
 // again from .1); an empty list removes the item.
@@ -658,19 +636,9 @@ export function fromTodos(board: JarvisTaskBoard, todos: unknown, actor?: string
       return title === '' ? [] : [{ title, status }]
     })
     .slice(0, MAX_SUBTASKS)
-  const old = board.items.find(i => i.origin === origin)
-  if (rows.length === 0) return old ? { ...board, items: board.items.filter(i => i !== old) } : board
-  if (!old && board.items.length >= MAX_ITEMS) return board
+  if (rows.length === 0) return dropItems(board, i => i.origin === origin)
   const titles = rows.map(r => r.title)
-  const made = old
-    ? replaceItem(board, withSubtasks({ ...old, subtasks: [], nextSub: 1 }, titles, actor))
-    : putItem(board, TODO_TITLE, titles, actor, { origin })
-  return {
-    ...made,
-    items: made.items.map(i =>
-      i.origin === origin ? { ...i, subtasks: i.subtasks.map((s, k) => ({ ...s, status: rows[k]?.status ?? s.status })) } : i,
-    ),
-  }
+  return mirror(board, origin, TODO_TITLE, i => withSubtasks({ ...i, subtasks: [], nextSub: 1 }, titles, actor, rows))
 }
 
 // TaskCreate's task as a subtask of the 內建任務 item, once per task id.
@@ -678,17 +646,9 @@ export function fromTaskCreate(board: JarvisTaskBoard, extId: unknown, subject: 
   const id = typeof extId === 'string' ? extId : ''
   const title = titleOf(subject)
   if (id === '' || title === '') return board
-  const old = board.items.find(i => i.origin === TASKS_ORIGIN)
-  if (old ? old.subtasks.some(s => s.extId === id) || old.subtasks.length >= MAX_SUBTASKS : board.items.length >= MAX_ITEMS) return board
-  const made = old
-    ? replaceItem(board, withSubtasks(old, [title], actor))
-    : putItem(board, TASKS_TITLE, [title], actor, { origin: TASKS_ORIGIN })
-  return {
-    ...made,
-    items: made.items.map(i =>
-      i.origin === TASKS_ORIGIN ? { ...i, subtasks: i.subtasks.map((s, k, all) => (k === all.length - 1 ? { ...s, extId: id } : s)) } : i,
-    ),
-  }
+  return mirror(board, TASKS_ORIGIN, TASKS_TITLE, i =>
+    i.subtasks.some(s => s.extId === id) || i.subtasks.length >= MAX_SUBTASKS ? i : withSubtasks(i, [title], actor, [{ extId: id }]),
+  )
 }
 
 // TaskUpdate on a mirrored task: its status and subject; `deleted` removes it.
