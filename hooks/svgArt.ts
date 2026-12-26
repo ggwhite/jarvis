@@ -1,5 +1,5 @@
-import { BIG_ROWS, BURN_RAMP, GAUGE_RAMP, bigPixels, bigWidth, pick } from './fleetChart'
-import type { Pixels, RingSpec, StackPart } from './fleetChart'
+import { BIG_ROWS, BURN_RAMP, GAUGE_RAMP, bigPixels, bigWidth, clamp01, pick } from './fleetChart'
+import type { Overlay, Pixels, RingSpec, StackPart } from './fleetChart'
 import { THEME } from './jarvis'
 
 // The tones a picture's quiet parts take: the track and unlit cells, the sights' frame, the
@@ -26,7 +26,7 @@ export const num = (x: number): string => (Number.isFinite(x) ? String(Math.roun
 export const esc = (s: string): string =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
-export const clamp01 = (x: number): number => (Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : 0)
+export { clamp01 }
 
 // A whole document `cols` cells wide and `rows` rows tall, in CSS px.
 export function svgDoc(cols: number, rows: number, body: string): string {
@@ -60,13 +60,13 @@ export function meterSvg(lit: number, total: number, color: string, pal: Palette
 }
 
 // A gradient across the fill's own box, `colors` evenly from its start to its end.
-const gradient = (id: string, colors: readonly string[], pal: Palette = DARK): string => {
+const gradient = (id: string, colors: readonly string[], pal: Palette): string => {
   const cs = colors.length === 0 ? [pal.frame] : colors
   const stops = cs.map((c, i) => `<stop offset="${num(cs.length > 1 ? i / (cs.length - 1) : 0)}" stop-color="${c}"/>`).join('')
   return `<linearGradient id="${id}" x1="0" x2="1" y1="0" y2="0">${stops}</linearGradient>`
 }
 
-const track = (w: number, pal: Palette = DARK): string => `<rect x="0" y="${BAR_Y}" width="${w}" height="${BAR_H}" rx="2" fill="${pal.muted}"/>`
+const track = (w: number, pal: Palette): string => `<rect x="0" y="${BAR_Y}" width="${w}" height="${BAR_H}" rx="2" fill="${pal.muted}"/>`
 
 // A bar `width` cells long filled to `pct`, the fill shaded along `colors`; the rest a muted track.
 export function rampBarSvg(width: number, pct: number, colors: readonly string[], pal: Palette = DARK): string {
@@ -156,7 +156,7 @@ export function pixelRects(px: Pixels, x0 = 0, y0 = 0, keep?: (color: string) =>
 export type SuitLook = { busy?: boolean; crewFlash?: boolean; paused?: boolean; still?: boolean; sights?: boolean }
 
 // the sights' four corners round a `w` by `h` picture
-const corners = (w: number, h: number, pal: Palette = DARK): string => {
+const corners = (w: number, h: number, pal: Palette): string => {
   const a = 8
   const i = 2
   const d = [
@@ -168,9 +168,14 @@ const corners = (w: number, h: number, pal: Palette = DARK): string => {
   return `<path d="${d.join('')}" fill="none" stroke="${pal.frame}" stroke-width="1.5"/>`
 }
 
+// the held suit's picture drawn last: every redraw asks for it again
+let lastSuit: { px: Pixels; look: string; source: string } | undefined
+
 // The suit as one picture: its breath, its eyes' glow and the scan line its own animations,
 // so nothing but the look decides the source.
 export function suitSvg(px: Pixels, look: SuitLook, pal: Palette = DARK): string {
+  const key = JSON.stringify([look, pal])
+  if (lastSuit?.px === px && lastSuit.look === key) return lastSuit.source
   const cols = Math.max(0, ...px.map(r => r.length))
   const rows = Math.ceil(px.length / 2)
   const pad = look.sights ? 2 : 0
@@ -190,7 +195,9 @@ export function suitSvg(px: Pixels, look: SuitLook, pal: Palette = DARK): string
       ? `<rect class="scan" x="${x0}" y="0" width="${cellPx(cols)}" height="${CELL_PX_H}" fill="${pal.bright}" opacity="0.18"><animate attributeName="y" values="0;${h - CELL_PX_H};0" dur="2s" repeatCount="indefinite"/></rect>`
       : ''
   const body = `<g>${breath}${pixelRects(px, x0, 0, c => !glows(c))}<g>${glow}${pixelRects(px, x0, 0, glows)}</g></g>`
-  return svgDoc(cols + 2 * pad, rows, `${look.sights ? corners(w, h, pal) : ''}${body}${scan}`)
+  const source = svgDoc(cols + 2 * pad, rows, `${look.sights ? corners(w, h, pal) : ''}${body}${scan}`)
+  lastSuit = { px, look: key, source }
+  return source
 }
 
 // The arc reactor beside the title, a cell: an ice-blue core pulsing while a squad member
@@ -212,14 +219,13 @@ export function bigTextSvg(text: string, color: string): string {
 }
 
 const MONO = 'ui-monospace,Menlo,monospace'
-
-// words centered on a cell row: what an overlay on a ring sets
-export type RingLabel = { row: number; text: string; color: string; bold?: boolean }
+// how far down its row a text's baseline sits
+const BASELINE = CELL_PX_H * 0.72
 
 // A ring lit clockwise from twelve o'clock as far as `pct` (red when depleted), the rest a
 // muted track; `labels` centered on their rows. `box`: a larger canvas, the ring at its top
 // center (a big gauge with its foot under it).
-export function ringSvg(spec: RingSpec, pct: number, depleted: boolean, labels: readonly RingLabel[], box?: { cols: number; rows: number }, pal: Palette = DARK): string {
+export function ringSvg(spec: RingSpec, pct: number, depleted: boolean, labels: readonly Overlay[], box?: { cols: number; rows: number }, pal: Palette = DARK): string {
   const ringCols = whole(spec.w)
   const ringRows = Math.ceil(whole(spec.h) / 2)
   const cols = box ? Math.max(whole(box.cols), ringCols) : ringCols
@@ -239,7 +245,7 @@ export function ringSvg(spec: RingSpec, pct: number, depleted: boolean, labels: 
   const words = labels
     .map(
       l =>
-        `<text x="${num(cx)}" y="${num(rowPx(l.row) + CELL_PX_H * 0.72)}" text-anchor="middle" font-family="${MONO}" font-size="13" fill="${l.color}"${l.bold ? ' font-weight="bold"' : ''}>${esc(l.text)}</text>`,
+        `<text x="${num(cx)}" y="${num(rowPx(l.row) + BASELINE)}" text-anchor="middle" font-family="${MONO}" font-size="13" fill="${l.color}"${l.bold ? ' font-weight="bold"' : ''}>${esc(l.text)}</text>`,
     )
     .join('')
   return svgDoc(cols, rows, trackRing + arc + words)
@@ -263,14 +269,9 @@ export function burnSvg(hours: readonly number[], width: number, rows: number, n
   const bw = Math.max(0, per - gap)
   let body = ''
   vs.forEach((v, i) => {
-    const x = num(i * per)
-    const lit = i === nowHour
-    if (v > 0 && max > 0) {
-      const bh = Math.max(2, (v / max) * h)
-      body += `<rect class="bar" x="${x}" y="${num(h - bh)}" width="${num(bw)}" height="${num(bh)}" fill="${lit ? pal.bright : pick(BURN_RAMP, v / max)}"/>`
-    } else {
-      body += `<rect class="floor" x="${x}" y="${num(h - 2)}" width="${num(bw)}" height="2" fill="${lit ? pal.bright : pal.muted}"/>`
-    }
+    const bh = v > 0 ? Math.max(2, (v / max) * h) : 2
+    const color = i === nowHour ? pal.bright : v > 0 ? pick(BURN_RAMP, v / max) : pal.muted
+    body += `<rect class="${v > 0 ? 'bar' : 'floor'}" x="${num(i * per)}" y="${num(h - bh)}" width="${num(bw)}" height="${num(bh)}" fill="${color}"/>`
   })
   const axisY = h + CELL_PX_H / 2
   body += `<line x1="0" y1="${num(axisY)}" x2="${w}" y2="${num(axisY)}" stroke="${pal.muted}" stroke-width="1"/>`
@@ -278,7 +279,7 @@ export function burnSvg(hours: readonly number[], width: number, rows: number, n
     const x = t * per
     if (!Number.isFinite(x) || x >= w) continue
     body += `<line x1="${num(x)}" y1="${num(axisY - 3)}" x2="${num(x)}" y2="${num(axisY + 3)}" stroke="${pal.muted}" stroke-width="1"/>`
-    body += `<text x="${num(x)}" y="${num(h + CELL_PX_H + CELL_PX_H * 0.72)}" font-family="${MONO}" font-size="11" fill="${pal.frame}">${String(t).padStart(2, '0')}</text>`
+    body += `<text x="${num(x)}" y="${num(h + CELL_PX_H + BASELINE)}" font-family="${MONO}" font-size="11" fill="${pal.frame}">${String(t).padStart(2, '0')}</text>`
   }
   if (Number.isInteger(nowHour) && nowHour >= 0 && nowHour < 24 && w > 0) {
     const nx = nowHour * per + bw / 2
@@ -288,28 +289,16 @@ export function burnSvg(hours: readonly number[], width: number, rows: number, n
 }
 
 // Box-drawing glyphs by the arms they reach from the cell's middle: left, right, up, down.
-const LIGHT_ARMS: Record<string, string> = {
-  '─': 'lr', '│': 'ud', '┌': 'rd', '┐': 'ld', '└': 'ru', '┘': 'lu',
-  '├': 'rud', '┤': 'lud', '┬': 'lrd', '┴': 'lru', '┼': 'lrud',
-  '╴': 'l', '╵': 'u', '╶': 'r', '╷': 'd',
-}
-const HEAVY_ARMS: Record<string, string> = {
-  '━': 'lr', '┃': 'ud', '┏': 'rd', '┓': 'ld', '┗': 'ru', '┛': 'lu',
-  '┣': 'rud', '┫': 'lud', '┳': 'lrd', '┻': 'lru', '╋': 'lrud',
-  '╸': 'l', '╹': 'u', '╺': 'r', '╻': 'd',
-}
-// dashed: across or down, the dashes in a cell, heavy or not
-const DASHED: Record<string, { across: boolean; n: number; heavy: boolean }> = {
-  '╌': { across: true, n: 2, heavy: false }, '╍': { across: true, n: 2, heavy: true },
-  '┄': { across: true, n: 3, heavy: false }, '┅': { across: true, n: 3, heavy: true },
-  '┈': { across: true, n: 4, heavy: false }, '┉': { across: true, n: 4, heavy: true },
-  '╎': { across: false, n: 2, heavy: false }, '╏': { across: false, n: 2, heavy: true },
-  '┆': { across: false, n: 3, heavy: false }, '┇': { across: false, n: 3, heavy: true },
-  '┊': { across: false, n: 4, heavy: false }, '┋': { across: false, n: 4, heavy: true },
-}
+const ARMS = ['lr', 'ud', 'rd', 'ld', 'ru', 'lu', 'rud', 'lud', 'lrd', 'lru', 'lrud', 'l', 'u', 'r', 'd']
+const armsOf = (glyphs: string): Record<string, string> => Object.fromEntries([...glyphs].map((ch, i) => [ch, ARMS[i] ?? '']))
+const LIGHT_ARMS = armsOf('─│┌┐└┘├┤┬┴┼╴╵╶╷')
+const HEAVY_ARMS = armsOf('━┃┏┓┗┛┣┫┳┻╋╸╹╺╻')
+// dashed: across then down, each 2, 3 and 4 dashes in a cell, each light then heavy
+const DASHED = '╌╍┄┅┈┉╎╏┆┇┊┋'
 const ROUNDED = '╭╮╰╯'
-// double and mixed corners and tees: each arm's stroke, left right up down, '-' none
+// double lines, double and mixed corners and tees: each arm's stroke, left right up down, '-' none
 const DOUBLE_ARMS: Record<string, string> = {
+  '═': 'dd--', '║': '--dd',
   '╔': '-d-d', '╗': 'd--d', '╚': '-dd-', '╝': 'd-d-', '╠': '-ddd', '╣': 'd-dd', '╦': 'dd-d', '╩': 'ddd-', '╬': 'dddd',
   '╒': '-d-s', '╓': '-s-d', '╕': 'd--s', '╖': 's--d', '╘': '-ds-', '╙': '-sd-', '╛': 'd-s-', '╜': 's-d-',
   '╞': '-dss', '╟': '-sdd', '╡': 'd-ss', '╢': 's-dd', '╤': 'dd-s', '╥': 'ss-d', '╧': 'dds-', '╨': 'ssd-', '╪': 'ddss', '╫': 'ssdd',
@@ -318,26 +307,35 @@ const DOUBLE_GAP = 2
 const RULE_LIGHT = 1.5
 const RULE_HEAVY = 3
 const RULE_R = 4
+// the rules already drawn: a page asks for the same few on every redraw
+const RULES = new Map<string, string>()
+const RULES_MAX = 256
 
 // A run of box-drawing glyphs and spaces drawn cell by cell, `color` its ink, so the lines
 // meet and take exactly their cells; '' when a glyph is not one it can draw.
 export function ruleSvg(text: string, color: string): string {
+  const key = `${color} ${text}`
+  const known = RULES.get(key)
+  if (known !== undefined) return known
+  if (RULES.size >= RULES_MAX) RULES.clear()
+  const source = drawRule(text, color)
+  RULES.set(key, source)
+  return source
+}
+
+function drawRule(text: string, color: string): string {
   const chars = [...text]
   const W = CELL_PX_W
   const H = CELL_PX_H
   const cy = H / 2
   // straight light, straight heavy, rounded corners, dashed light, dashed heavy
   const d = { light: '', heavy: '', round: '', dashLight: '', dashHeavy: '' }
+  const across = (y: number, from: number, to: number) => `M${num(from)} ${num(y)}H${num(to)}`
+  const down = (x: number, from: number, to: number) => `M${num(x)} ${num(from)}V${num(to)}`
   const arms = (x: number, a: string): string => {
     const cx = x + W / 2
-    let out = ''
-    const l = a.includes('l')
-    const r = a.includes('r')
-    const u = a.includes('u')
-    const dn = a.includes('d')
-    if (l || r) out += `M${num(l ? x : cx)} ${num(cy)}H${num(r ? x + W : cx)}`
-    if (u || dn) out += `M${num(cx)} ${num(u ? 0 : cy)}V${num(dn ? H : cy)}`
-    return out
+    const [l, r, u, dn] = [...'lrud'].map(c => a.includes(c))
+    return (l || r ? across(cy, l ? x : cx, r ? x + W : cx) : '') + (u || dn ? down(cx, u ? 0 : cy, dn ? H : cy) : '')
   }
   // the strokes of a double or mixed glyph: a double arm two lines DOUBLE_GAP either side of
   // the middle, meeting the other arms' lines where they cross
@@ -345,9 +343,7 @@ export function ruleSvg(text: string, color: string): string {
     const [l, r, u, dn] = [...spec].map(c => (c === '-' ? '' : c)) as [string, string, string, string]
     const cx = x + W / 2
     const g = DOUBLE_GAP
-    const across = (y: number, a: number, b: number) => `M${num(a)} ${num(y)}H${num(b)}`
-    const down = (xx: number, a: number, b: number) => `M${num(xx)} ${num(a)}V${num(b)}`
-    if (spec === spec.replace(/s/g, '')) {
+    if (!spec.includes('s')) {
       // all double: each of the four lines broken where an arm leaves through it
       let out = ''
       for (const [y, gone] of [[cy - g, u], [cy + g, dn]] as const) {
@@ -371,41 +367,33 @@ export function ruleSvg(text: string, color: string): string {
     const right = r ? x + W : u && dn ? cx - g : cx + g
     return down(cx - g, u ? 0 : cy, dn ? H : cy) + down(cx + g, u ? 0 : cy, dn ? H : cy) + across(cy, left, right)
   }
-  for (let i = 0; i < chars.length; i += 1) {
-    const ch = chars[i] as string
+  for (const [i, ch] of chars.entries()) {
     const x = i * W
     const cx = x + W / 2
     if (ch === ' ') continue
     const light = LIGHT_ARMS[ch]
     const heavy = HEAVY_ARMS[ch]
-    const dash = DASHED[ch]
     const dbl = DOUBLE_ARMS[ch]
+    const dash = DASHED.indexOf(ch)
     if (light !== undefined) d.light += arms(x, light)
     else if (heavy !== undefined) d.heavy += arms(x, heavy)
     else if (dbl !== undefined) d.light += doubled(x, dbl)
-    else if (ch === '═') d.light += `M${num(x)} ${num(cy - 2)}H${num(x + W)}M${num(x)} ${num(cy + 2)}H${num(x + W)}`
-    else if (ch === '║') d.light += `M${num(cx - 2)} 0V${H}M${num(cx + 2)} 0V${H}`
     else if (ROUNDED.includes(ch)) {
       const r = RULE_R
+      // down to the cell's bottom edge, or up to its top
+      const [edge, y, sweep] = ch === '╭' || ch === '╮' ? [H, num(cy + r), 1] : [0, num(cy - r), 0]
       d.round +=
-        ch === '╭'
-          ? `M${num(cx)} ${H}V${num(cy + r)}A${r} ${r} 0 0 1 ${num(cx + r)} ${num(cy)}H${num(x + W)}`
-          : ch === '╮'
-            ? `M${num(x)} ${num(cy)}H${num(cx - r)}A${r} ${r} 0 0 1 ${num(cx)} ${num(cy + r)}V${H}`
-            : ch === '╰'
-              ? `M${num(cx)} 0V${num(cy - r)}A${r} ${r} 0 0 0 ${num(cx + r)} ${num(cy)}H${num(x + W)}`
-              : `M${num(x)} ${num(cy)}H${num(cx - r)}A${r} ${r} 0 0 0 ${num(cx)} ${num(cy - r)}V0`
-    } else if (dash !== undefined) {
-      const len = dash.across ? W : H
-      const step = len / dash.n
+        ch === '╭' || ch === '╰'
+          ? `M${num(cx)} ${edge}V${y}A${r} ${r} 0 0 ${sweep} ${num(cx + r)} ${num(cy)}H${num(x + W)}`
+          : `M${num(x)} ${num(cy)}H${num(cx - r)}A${r} ${r} 0 0 ${sweep} ${num(cx)} ${y}V${edge}`
+    } else if (dash >= 0) {
+      const len = dash < 6 ? W : H
+      const step = len / (2 + (Math.floor(dash / 2) % 3))
       let out = ''
-      for (let k = 0; k < dash.n; k += 1) {
-        const a = k * step + step / 4
-        const b = a + step / 2
-        out += dash.across ? `M${num(x + a)} ${num(cy)}H${num(x + b)}` : `M${num(cx)} ${num(a)}V${num(b)}`
+      for (let a = step / 4; a < len; a += step) {
+        out += dash < 6 ? across(cy, x + a, x + a + step / 2) : down(cx, a, a + step / 2)
       }
-      if (dash.heavy) d.dashHeavy += out
-      else d.dashLight += out
+      d[dash % 2 === 1 ? 'dashHeavy' : 'dashLight'] += out
     } else return ''
   }
   const path = (dd: string, width: number, extra: string): string =>

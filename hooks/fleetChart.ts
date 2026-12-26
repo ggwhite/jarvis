@@ -10,7 +10,7 @@ export type Cell = { ch: string; fg?: string; bg?: string; bold?: boolean }
 // A picture two pixels per cell tall: each a color or nothing.
 export type Pixels = (string | undefined)[][]
 
-const clamp01 = (x: number): number => (Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : 0)
+export const clamp01 = (x: number): number => (Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : 0)
 
 // every channel value as its two digits, and the colors already parsed: the same few are
 // mixed again on every frame
