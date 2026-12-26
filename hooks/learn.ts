@@ -69,8 +69,8 @@ export type Learn = {
   due(now: number): boolean
   /** Reads the ledger and every session's lesson events again; true when it found something new. */
   load(now: number, force?: boolean): Promise<boolean>
-  /** Settles once a load under way is done; at once when there is none. */
-  ready(): Promise<void>
+  /** Settles once the ledger was read: begins the first load, or waits for one under way. */
+  ready(now: number): Promise<void>
   backfill(now: number): Promise<number>
   lessons(now: number): Lesson[]
   health14(now: number): HealthRow[]
@@ -485,7 +485,7 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
 
     load,
 
-    ready: async () => void (await loading),
+    ready: async now => void (await (loadedAt === undefined ? load(now) : loading)),
 
     backfill: now => safe(() => backfill(now), 0),
 

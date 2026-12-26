@@ -149,13 +149,15 @@ const writes = (on: On) => {
 
 const ms = () => performance.now()
 
-// the best and the middle of `n` runs: the best is the steadiest figure on a busy machine
-const measure = async (n: number, f: (i: number) => Promise<unknown>) => {
+// the best and the middle of `n` runs: the best is the steadiest figure on a busy machine;
+// `between` runs after each, untimed
+const measure = async (n: number, f: (i: number) => Promise<unknown>, between?: () => Promise<unknown>) => {
   const all: number[] = []
   for (let i = 0; i < n; i++) {
     const t = ms()
     await f(i)
     all.push(ms() - t)
+    await between?.()
   }
   all.sort((a, b) => a - b)
   return { best: all[0] ?? 0, median: all[Math.floor(n / 2)] ?? 0 }
@@ -182,11 +184,23 @@ const fill = async ($: Engine) => {
 
 test('session start with a two-month ledger', { timeoutMs: 300_000 }, async ($, on) => {
   const disk = ledger()
-  engine(on, disk)
-  await start($)
-  disk.reads = disk.lists = 0
+  const clock = engine(on, disk)
   // a start again in the same process (a hot reload, a resume) loads the ledger anew
-  report('session start', await measure(5, () => start($)), { reads: disk.reads / 5, lists: disk.lists / 5 })
+  // each start's background work ends before the next one begins
+  const settle = async () => {
+    await clock.advance(10)
+    await new Promise(done => setTimeout(done, 100))
+  }
+  await start($)
+  await settle()
+  disk.reads = disk.lists = 0
+  report('session start', await measure(5, () => start($), settle), { reads: disk.reads / 5, lists: disk.lists / 5 })
+  // the longest wait: a prompt sent at once, which needs the ledger read
+  const both = async (i: number) => {
+    await start($)
+    await $.prompt.submit({ text: `please do thing ${i}`, origin: { kind: 'composer' } } as never)
+  }
+  report('session start and a prompt at once', await measure(5, both, settle))
 })
 
 test('a busy session', { timeoutMs: 300_000 }, async ($, on) => {

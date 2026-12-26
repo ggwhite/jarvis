@@ -352,13 +352,15 @@ async function startLearn($: Pick<EngineInterface, 'clock' | 'fs' | 'process' | 
     { home: s.names.home, session, project: s.names.cwd.split('/').filter(Boolean).pop() ?? '' },
   )
   s.learn = made
-  // read in the background: a prompt, the lesson tool and the Lessons page wait for it, and a
-  // resumed session's flush reads its own rows first, so it never writes over them
-  void made.load(now, true).then(() => {
+  // read once the start has returned, or as soon as a prompt, the lesson tool or the Lessons page
+  // waits for it; a resumed session's flush reads its own rows first, so it never writes over them
+  const first = async () => {
+    await made.ready(now)
     s.lessons = undefined
     redraw($)
-    return made.backfill(now)
-  })
+    await made.backfill(now)
+  }
+  await $.clock.after(1, () => void first())
 }
 
 // The fleet page's poll, which runs while it is the page and was drawn within FLEET_SEEN_MS, and
@@ -611,7 +613,7 @@ const commitPresses = ($: Pick<EngineInterface, 'fs' | 'process' | 'ui'>, s: Ses
 const lessonsPage = async (s: Session, now: number, session: string): Promise<LessonsView> => {
   const l = s.learn
   if (!l) return { health: [], lessons: [], ledgerPath: ledgerDir(s.names.home || '~'), session }
-  await l.ready()
+  await l.ready(now)
   if (s.lessons === undefined || s.lessons.of !== l || now - s.lessons.at >= LOAD_MS) {
     s.lessons = { of: l, at: now, view: { health: l.health14(now), lessons: l.lessons(now), ledgerPath: ledgerDir(s.names.home), session } }
   }
@@ -818,7 +820,7 @@ export const register: Register = on => {
   // The learning loop's tool: list lessons, or record a rule applied or reverted.
   on('tool.call', { tool: LESSON_TOOL }, async ($, e) => {
     const now = await stampNow($)
-    await s.learn?.ready()
+    if (now !== undefined) await s.learn?.ready(now)
     const text = s.learn && now !== undefined ? s.learn.toolCall(e as unknown as Input, now) : tr('lesson.tool.none')
     return text.startsWith('error:') ? { deny: text } : { result: text }
   })
@@ -940,7 +942,7 @@ export const register: Register = on => {
     const l = s.learn
     let extra: string[] = []
     if (l && now !== undefined) {
-      await l.ready()
+      await l.ready(now)
       if (typed) l.prompt(e.text, now)
       // what inject queues and marks injected changes what the page shows
       s.lessons = undefined

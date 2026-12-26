@@ -16,4 +16,4 @@ else
   cp "$root/.claude-plugin/plugin.json" "$stage/.claude-plugin/"
 fi
 cp "$root/bench/scenarios.ts" "$stage/tests/bench.test.ts"
-claude plugin test "$stage" | sed -n -e 's/^bench //p' -e '/^(fail)/p' -e '/^ *[0-9]* fail/p'
+claude plugin test "$stage" 2>&1 | sed -n -e 's/^bench //p' -e '/^(fail)/p' -e '/^ *[0-9]* fail/p'
