@@ -41,6 +41,7 @@ import {
 import type { Readout } from './suit'
 import { CHANGE_ICON, COMMIT_ICON, PHASE_ICON, ROLE_ICON, SECTION_ICON, TAB_ICON, TITLE_ICON, withIcon } from './icons'
 import { MAX_LISTED, diffLines } from './changesView'
+import type { CommitTree } from './gitCommits'
 import type { ChangeEntry, ChangeGroup, ChangesView } from './changesView'
 import { isFailed } from './gitDiff'
 import type { DiffRow, Failed, NumstatRow } from './gitDiff'
@@ -397,6 +398,20 @@ const splitPress = (segs: readonly Seg[]): { lead: Seg[]; label: Seg[]; rest: Se
   return { lead: live.slice(0, i), label: live.slice(i, end), rest: live.slice(end) }
 }
 
+// The segments as few nodes as draw the same: blanks join the word before them, and words of one
+// look each other. Every node costs the engine far more than its text.
+function joined(segs: readonly Seg[]): Seg[] {
+  const out: Seg[] = []
+  for (const s of segs) {
+    if (s.t === '') continue
+    const last = out.at(-1)
+    const flat = last !== undefined && !last.bg && !last.inverse && !s.bg && !s.inverse
+    if (flat && (s.t.trim() === '' || (last.color === s.color && !last.bold === !s.bold))) last.t += s.t
+    else out.push({ ...s })
+  }
+  return out
+}
+
 // Cuts a line to `width` cells; the segment that overruns ends in an ellipsis, unless
 // only its trailing padding was cut.
 function clip(segs: readonly Seg[], width: number): Seg[] {
@@ -501,7 +516,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   // Desktop: rules and padding side by side in one ink drawn as one picture of lines, so they
   // meet and take exactly their cells; padding alone stays an empty cell box
   const texts = (segs: readonly Seg[]): RenderElement[] => {
-    if (!svgOn) return segs.filter(s => s.t !== '').map(segNode)
+    if (!svgOn) return joined(segs).map(textNode)
     // a spacer stays even with no cells: what follows it keeps to the line's end
     const live = segs.filter(s => s.t !== '' || s.fill)
     const out: RenderElement[] = []
@@ -535,7 +550,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   }
 
   // a Button holds only text: its segments drawn as glyphs whatever the surface
-  const plainTexts = (segs: readonly Seg[]) => segs.filter(s => s.t !== '').map(textNode)
+  const plainTexts = (segs: readonly Seg[]) => (svgOn ? segs.filter(s => s.t !== '') : joined(segs)).map(textNode)
 
   // Desktop: a line with a spacer spans its cells, so the spacer has room to take up
   const spanOf = (segs: readonly Seg[]) => (svgOn && segs.some(s => s.fill) ? { width: segsWidth(segs) } : {})
@@ -584,6 +599,23 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
       </Box>
     )
   }
+
+  // a word that is a press: the one chosen of its row inverted
+  const chip = (key: string, text: string, onPress: () => void, chosen = false): RenderElement => (
+    <Button key={key} plain onPress={onPress}>
+      {chosen ? (
+        <Text bold inverse color={ACCENT}>
+          {text}
+        </Text>
+      ) : (
+        <Text color={FRAME}>{text}</Text>
+      )}
+    </Button>
+  )
+
+  // a ready node one row tall, and a row that is one press
+  const rowOf = (node: RenderElement): Line => ({ h: 1, node })
+  const pressLine = (...args: Parameters<typeof pressRow>): Line => rowOf(pressRow(...args))
 
   // a picture `wide` cells by `tall` rows, or undefined when it may not be drawn (then the glyphs are)
   const svgNode = (source: string, alt: string, wide: number, tall: number, animated = false): RenderElement | undefined =>
@@ -698,27 +730,28 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   const roleShown = ROLES.find(r => r === ctx.role)
   // the detail page opened from the role page goes back there
   const detailBack: JarvisPage = ctx.detailFrom === 'roleDetail' && roleShown ? 'roleDetail' : 'now'
-  // a detail page whose subagent, session or file left the list is its list page
-  const page: JarvisPage =
-    ctx.page === 'detail' && !selected
-      ? detailBack
-      : ctx.page === 'roleDetail' && !roleShown
-        ? 'stats'
-        : ctx.page === 'fleetDetail' && !fleetSelected
-        ? 'fleet'
-        : ctx.page === 'changeDiff' && diffAt < 0
-          ? 'changes'
-          : ctx.page === 'commitTree' && !ctx.commits?.repo
-            ? 'changes'
-            : ctx.page === 'commitDiff' && !ctx.commits?.diff
-              ? ctx.commits?.repo
-                ? 'commitTree'
-                : 'changes'
-              : ctx.page === 'stashDiff' && !ctx.commits?.stashDiff
-                ? ctx.commits?.repo
-                  ? 'commitTree'
-                  : 'changes'
-                : ctx.page
+  // a detail page whose subagent, session, file, commit or stash left is the page above it
+  const pageShown = (): JarvisPage => {
+    switch (ctx.page) {
+      case 'detail':
+        return selected ? 'detail' : detailBack
+      case 'roleDetail':
+        return roleShown ? 'roleDetail' : 'stats'
+      case 'fleetDetail':
+        return fleetSelected ? 'fleetDetail' : 'fleet'
+      case 'changeDiff':
+        return diffAt < 0 ? 'changes' : 'changeDiff'
+      case 'commitTree':
+        return ctx.commits?.repo ? 'commitTree' : 'changes'
+      case 'commitDiff':
+        return ctx.commits?.diff ? 'commitDiff' : ctx.commits?.repo ? 'commitTree' : 'changes'
+      case 'stashDiff':
+        return ctx.commits?.stashDiff ? 'stashDiff' : ctx.commits?.repo ? 'commitTree' : 'changes'
+      default:
+        return ctx.page
+    }
+  }
+  const page = pageShown()
   const onFleet = page === 'fleet' || page === 'fleetDetail'
 
   // ---- 標題列 -------------------------------------------------------------
@@ -752,24 +785,20 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   // ---- 分頁列 -------------------------------------------------------------
 
   const tabBar = (): Block => {
-    const actions: { key: string; label: string; run: () => void }[] = []
-    if (page === 'detail') actions.push({ key: 'back', label: tr('common.back'), run: () => ctx.go(detailBack) })
-    if (page === 'roleDetail') actions.push({ key: 'back', label: tr('common.back'), run: () => ctx.go('stats') })
-    if (page === 'fleetDetail') {
-      actions.push({ key: 'back', label: tr('common.back'), run: () => ctx.go('fleet') })
-      if (fleetSelected) {
-        const paneId = fleetSelected.paneId
-        actions.push({ key: 'jump', label: tr('common.jump'), run: () => ctx.jump(paneId) })
-      }
-    }
-    if (page === 'changeDiff') actions.push({ key: 'back', label: tr('common.back'), run: () => ctx.go('changes') })
-    if (page === 'commitTree') {
-      actions.push({ key: 'cm-refresh', label: tr('common.refresh'), run: () => ctx.commits?.refreshTree() })
-      actions.push({ key: 'back', label: tr('common.back'), run: () => (ctx.commits ? ctx.commits.back() : ctx.go('changes')) })
-    }
+    const back = (run: () => void) => ({ key: 'back', label: tr('common.back'), run })
     // a commit's and a stash's diff go back to the tree page as it was: the branch, the sub-page
-    if (page === 'commitDiff' || page === 'stashDiff') actions.push({ key: 'back', label: tr('common.back'), run: () => ctx.go('commitTree') })
-    if (page === 'log') actions.push({ key: 'pause', label: ctx.paused ? tr('common.resume') : tr('common.pause'), run: ctx.pause })
+    const toTree = [back(() => ctx.go('commitTree'))]
+    const actionsOf: Partial<Record<JarvisPage, { key: string; label: string; run: () => void }[]>> = {
+      detail: [back(() => ctx.go(detailBack))],
+      roleDetail: [back(() => ctx.go('stats'))],
+      fleetDetail: [back(() => ctx.go('fleet')), { key: 'jump', label: tr('common.jump'), run: () => ctx.jump(ctx.paneId) }],
+      changeDiff: [back(() => ctx.go('changes'))],
+      commitTree: [{ key: 'cm-refresh', label: tr('common.refresh'), run: () => ctx.commits?.refreshTree() }, back(() => ctx.commits?.back())],
+      commitDiff: toTree,
+      stashDiff: toTree,
+      log: [{ key: 'pause', label: ctx.paused ? tr('common.resume') : tr('common.pause'), run: ctx.pause }],
+    }
+    const actions = actionsOf[page] ?? []
     const tabText = (tab: (typeof TABS)[number], compact: boolean) =>
       compact && tab.page !== page ? withIcon(tab.icon, '') : withIcon(tab.icon, tab.label)
     const actionText = (a: (typeof actions)[number], compact: boolean) => (compact ? [...a.label][0] ?? a.label : a.label)
@@ -789,29 +818,11 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
         ((page === 'changeDiff' || page === 'commitTree' || page === 'commitDiff' || page === 'stashDiff') && tab.page === 'changes') ||
         (page === 'roleDetail' && tab.page === 'stats')
       const text = tabText(tab, tabsCompact)
-      return pressBox(
-        [{ t: text }],
-        <Button key={`tab-${tab.page}`} plain onPress={() => ctx.go(tab.page)}>
-          {current ? (
-            <Text bold inverse color={ACCENT}>
-              {text}
-            </Text>
-          ) : (
-            <Text color={FRAME}>{text}</Text>
-          )}
-        </Button>,
-      )
+      return pressBox([{ t: text }], chip(`tab-${tab.page}`, text, () => ctx.go(tab.page), current))
     })
     for (const a of actions) {
       const text = actionText(a, actionsCompact)
-      nodes.push(
-        pressBox(
-          [{ t: text }],
-          <Button key={a.key} plain onPress={a.run}>
-            <Text color={FRAME}>{text}</Text>
-          </Button>,
-        ),
-      )
+      nodes.push(pressBox([{ t: text }], chip(a.key, text, a.run)))
     }
     return {
       h: 1,
@@ -969,59 +980,23 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
       last,
     ]
     const col1W = Math.max(...col1.map(segsWidth))
-    if (mode === 'wide') {
-      // half the pane leaves too little room beside the digits for both tools on one line
-      const tool = (x: { tool: string; count: number }): Seg[] => [
-        { t: x.tool, color: TOOL_COLOR, bold: true },
-        { t: ` ${x.count}`, color: PRIMARY },
-      ]
-      const [first, second] = top
-      const col2W: Seg[][] = [
-        chain,
-        [{ t: 'TOP ', color: FRAME }, ...(first ? tool(first) : [{ t: '--', color: FRAME }])],
-        second ? [sp(cellWidth('TOP ')), ...tool(second)] : [],
-        last,
-      ]
-      if (bigPic) {
-        const right = [0, 1, 2, 3].map(i => [
-          sp(2),
-          ...padSegs(col1[i] ?? [], col1W),
-          sp(2),
-          ...clip(col2W[i] ?? [], Math.max(0, inner - dW - 2 - col1W - 2)),
-        ])
-        return { w, color: FRAME, lines: [headLine, beside(bigPic, right, 4)] }
-      }
-      const rows = [0, 1, 2, 3].map(i => [
-        ...(digits[i] ? chartLine(digits[i]) : [sp(dW)]),
-        sp(2),
-        ...padSegs(col1[i] ?? [], col1W),
-        sp(2),
-        ...clip(col2W[i] ?? [], Math.max(0, inner - dW - 2 - col1W - 2)),
-      ])
-      return { w, color: FRAME, lines: [headLine, ...rows] }
-    }
     if (mode === 'narrow') {
-      const under = [0, 1, 2].map(i => clip([...padSegs(col1[i] ?? [], col1W), sp(2), ...(col2[i] ?? [])], inner))
-      if (bigPic) return { w, color: FRAME, lines: [headLine, { h: BIG_ROWS, node: <Box flexDirection="row">{bigPic}</Box> }, ...under] }
-      return { w, color: FRAME, lines: [headLine, ...digits.map(r => chartLine(r)), ...under] }
+      const under = col1.map((c, i) => clip([...padSegs(c, col1W), sp(2), ...(col2[i] ?? [])], inner))
+      const big: Line[] = bigPic ? [{ h: BIG_ROWS, node: <Box flexDirection="row">{bigPic}</Box> }] : digits.map(chartLine)
+      return { w, color: FRAME, lines: [headLine, ...big, ...under] }
     }
-    if (bigPic) {
-      const right = [0, 1, 2].map(i => [
-        sp(2),
-        ...padSegs(col1[i] ?? [], col1W),
-        sp(2),
-        ...clip(col2[i] ?? [], Math.max(0, inner - dW - 2 - col1W - 2)),
-      ])
-      return { w, color: FRAME, lines: [headLine, beside(bigPic, right, 3)] }
-    }
-    const rows = [0, 1, 2].map(i => [
-      ...chartLine(digits[i] ?? []),
-      sp(2),
-      ...padSegs(col1[i] ?? [], col1W),
-      sp(2),
-      ...clip(col2[i] ?? [], Math.max(0, inner - dW - 2 - col1W - 2)),
+    // half the pane leaves too little room beside the digits for both tools on one line
+    const [first = [{ t: '--', color: FRAME }], second] = top.map((x): Seg[] => [
+      { t: x.tool, color: TOOL_COLOR, bold: true },
+      { t: ` ${x.count}`, color: PRIMARY },
     ])
-    return { w, color: FRAME, lines: [headLine, ...rows] }
+    const right = (mode === 'wide' ? [chain, [{ t: 'TOP ', color: FRAME }, ...first], second ? [sp(cellWidth('TOP ')), ...second] : [], last] : col2).map(
+      (c, i): Seg[] => [sp(2), ...padSegs(col1[i] ?? [], col1W), sp(2), ...clip(c, Math.max(0, inner - dW - 2 - col1W - 2))],
+    )
+    const lines: Line[] = bigPic
+      ? [beside(bigPic, right, right.length)]
+      : right.map((c, i) => [...(digits[i] ? chartLine(digits[i]) : [sp(dW)]), ...c])
+    return { w, color: FRAME, lines: [headLine, ...lines] }
   }
 
   // `cut`: rows for the roles, the last one saying how many more there are.
@@ -1193,24 +1168,25 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   const mkOf = (a: JarvisAgent) => `MK-${memberOf(a).n}`
 
   const phase = (a: JarvisAgent) => phaseOf(a, view.now)
+  const isLive = (p: Phase) => p === 'init' || p === 'active' || p === 'waiting'
+  const iconColor = (p: Phase, own: string) => (isLive(p) ? own : p === 'failed' ? ERROR : p === 'complete' ? SUCCESS : MUTED)
   // a squad member's status icon; a compact card's scan sweep is one cell of it
   const icon = (a: JarvisAgent, compact: boolean): string => {
     const p = phase(a)
-    if (p === 'init') return compact ? [...ctx.scan][0] ?? '' : ctx.scan
-    return p === 'active'
-      ? ctx.frame
-      : p === 'waiting'
-        ? PHASE_ICON.waiting
-        : p === 'complete'
-          ? PHASE_ICON.complete
-          : p === 'failed'
-            ? PHASE_ICON.failed
-            : '?'
+    if (p === 'init') return compact ? ([...ctx.scan][0] ?? '') : ctx.scan
+    return p === 'active' ? ctx.frame : p === 'lost' ? '?' : PHASE_ICON[p]
   }
   const markOf = (a: JarvisAgent) => {
     const [open, close] = BRACKET[a.status === 'running' ? 'live' : 'done']
     const n = memberOf(a).n
     return `${open}${n < 1 ? 'MK' : `MK-${n}`}${close}`
+  }
+
+  // how long a member ran, and its tokens, left out until a running one has any
+  const readoutOf = (a: JarvisAgent) => fmtReadout(elapsedMs(a, view.now))
+  const metaOf = (a: JarvisAgent) => {
+    const n = tokenTotal(tokensOf(a))
+    return a.status === 'running' && n === 0 ? '' : fmtK(n)
   }
 
   const agentBlock = (shownFinished: number, room: number): Block => {
@@ -1235,11 +1211,6 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     const nameText = (a: JarvisAgent) => withIcon(ROLE_ICON[dispatchRoleOf(a)], typeLabel(a.type))
     const nameW = Math.min(15, Math.max(4, ...agentsShown.filter(x => !x.member).map(x => cellWidth(nameText(x.a)))))
     const badgeW = Math.max(...agentsShown.map(x => cellWidth(badgeText(x.a.model))))
-    const readoutOf = (a: JarvisAgent) => fmtReadout(elapsedMs(a, view.now))
-    const metaOf = (a: JarvisAgent) => {
-      const n = tokenTotal(tokensOf(a))
-      return a.status === 'running' && n === 0 ? '' : fmtK(n)
-    }
     const statusOf = (a: JarvisAgent, full: boolean): string => {
       const lock = view.locks.get(a.id)
       if (lock) return full ? LOCK_TEXT[lock].full : LOCK_TEXT[lock].short
@@ -1279,23 +1250,13 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     const row = (a: JarvisAgent, member?: 'mid' | 'last'): Line => {
       const p = phase(a)
       const { n, color } = memberOf(a)
-      const live = p === 'init' || p === 'active' || p === 'waiting'
+      const live = isLive(p)
       const lock = view.locks.get(a.id)
       // a finished, failed or lost card reads in the frame gold; its brackets and mark are
       // the dark brown
       const tone: Partial<Seg> = live ? {} : { color: FRAME }
       const statusColor =
-        lock === 'lost'
-          ? ERROR
-          : lock === 'relocked'
-            ? BRIGHT
-            : p === 'init'
-              ? PRIMARY
-              : p === 'active' || p === 'waiting'
-                ? ACCENT
-                : p === 'failed'
-                  ? ERROR
-                  : FRAME
+        lock === 'lost' || p === 'failed' ? ERROR : lock === 'relocked' ? BRIGHT : p === 'init' ? PRIMARY : live ? ACCENT : FRAME
       const name: Seg = member
         ? { t: padCells(member === 'last' ? '└─' : '├─', nameW), color: live ? ROLE_COLOR.workflow : MUTED }
         : { t: padCells(nameText(a), nameW), bold: true, color: live ? color : FRAME }
@@ -1307,7 +1268,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
           bold: live,
         },
         sp(markW - cellWidth(markOf(a)) + 1),
-        { t: padCells(icon(a, compact), icW), color: live ? color : p === 'failed' ? ERROR : p === 'complete' ? SUCCESS : MUTED },
+        { t: padCells(icon(a, compact), icW), color: iconColor(p, color) },
         sp(1),
         ...(rowFit.name ? [name, sp(1)] : []),
         ...(rowFit.badge ? [{ ...b, t: padCells(b.t, badgeW), ...tone }, sp(1)] : []),
@@ -1426,24 +1387,22 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   // a token count: 1.2k, 61k, 2.4M
   const tokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : fmtK(n))
 
+  // a labelled value of a detail page
+  const FIELD_W = 9
+  const field = (label: string, value: Seg[]): Seg[] => [{ t: padCells(label, FIELD_W), color: FRAME }, ...value]
+
   const detailBlock = (a: JarvisAgent): Block => {
-    const labelW = 9
     const color = memberOf(a).color
-    const field = (label: string, value: Seg[]): Seg[] => [{ t: padCells(label, labelW), color: FRAME }, ...value]
     const p = phaseOf(a, view.now)
     const words = PHASE_TEXT[p].full
-    const status: Seg[] =
-      p === 'init'
-        ? [{ t: `${ctx.scan} ${words}`, color: PRIMARY, bold: true }]
-        : p === 'active'
-          ? [{ t: `${ctx.frame} ${words}`, color: ACCENT, bold: true }, ...(a.tool !== '' ? [{ t: ` · ${a.tool}`, color: FRAME }] : [])]
-          : p === 'waiting'
-            ? [{ t: withIcon(PHASE_ICON.waiting, words), color: ACCENT, bold: true }]
-            : p === 'complete'
-              ? [{ t: withIcon(PHASE_ICON.complete, ''), color: SUCCESS }, { t: words, color: FRAME }]
-              : p === 'failed'
-                ? [{ t: withIcon(PHASE_ICON.failed, words), color: ERROR }]
-                : [{ t: `? ${words}`, color: FRAME }]
+    const statusOf: Record<Phase, Seg[]> = {
+      init: [{ t: `${ctx.scan} ${words}`, color: PRIMARY, bold: true }],
+      active: [{ t: `${ctx.frame} ${words}`, color: ACCENT, bold: true }, ...(a.tool !== '' ? [{ t: ` · ${a.tool}`, color: FRAME }] : [])],
+      waiting: [{ t: withIcon(PHASE_ICON.waiting, words), color: ACCENT, bold: true }],
+      complete: [{ t: withIcon(PHASE_ICON.complete, ''), color: SUCCESS }, { t: words, color: FRAME }],
+      failed: [{ t: withIcon(PHASE_ICON.failed, words), color: ERROR }],
+      lost: [{ t: `? ${words}`, color: FRAME }],
+    }
     const lines: Line[] = [
       [
         { t: `${a.status === 'running' ? `⌜ ${mkOf(a)} ⌝` : `⌞ ${mkOf(a)} ⌟`} `, color, bold: true },
@@ -1452,7 +1411,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
       ],
       field(tr('field.type'), [{ t: a.type, bold: true, color }]),
       field(tr('field.model'), [{ ...badge(a.model), t: shortModel(a.model) }]),
-      field(tr('field.status'), status),
+      field(tr('field.status'), statusOf[p]),
       field(tr('field.task'), [{ t: a.description, color: PRIMARY }]),
       field(tr('field.started'), [{ t: fmtClock(a.runStartedAt), color: PRIMARY }]),
       field(tr('field.elapsed'), [{ t: fmtDur(elapsedMs(a, view.now)), color: BRIGHT, bold: true }]),
@@ -1541,45 +1500,35 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
       ...(failW > 0 ? [sp(2), { t: failText(g), color: ERROR }] : []),
     ]
 
-    const durOf = (a: JarvisAgent) => fmtReadout(elapsedMs(a, view.now))
-    const tokOf = (a: JarvisAgent) => {
-      const n = tokenTotal(tokensOf(a))
-      return a.status === 'running' && n === 0 ? '' : fmtK(n)
-    }
     const markW = widest(runs.map(markOf))
     const iconW = Math.max(1, widest(runs.map(a => icon(a, true))))
     const modelW = widest(runs.map(a => modelLabel(a.model).t))
-    const durW = widest(runs.map(durOf))
-    const runTokW = widest(runs.map(tokOf))
+    const durW = widest(runs.map(readoutOf))
+    const runTokW = widest(runs.map(metaOf))
     // narrow, the description is cut first
     const descW = Math.max(0, inner - (markW + 1 + iconW + 1 + modelW + 1) - (1 + durW + 2 + runTokW))
     const runRow = (a: JarvisAgent): Line => {
       const p = phase(a)
-      const live = p === 'init' || p === 'active' || p === 'waiting'
+      const live = isLive(p)
       const { n, color } = memberOf(a)
       const model = modelLabel(a.model)
       const segs = clip(
         [
           { t: padCells(markOf(a), markW), color: live ? color : FRAME, bold: live },
           sp(1),
-          { t: padCells(icon(a, true), iconW), color: live ? color : p === 'failed' ? ERROR : p === 'complete' ? SUCCESS : MUTED },
+          { t: padCells(icon(a, true), iconW), color: iconColor(p, color) },
           sp(1),
           { t: padCells(model.t, modelW), color: model.color },
           sp(1),
           ...padFill({ t: a.description, color: live ? PRIMARY : FRAME }, descW),
           sp(1),
-          { t: padCells(durOf(a), durW, 'right'), ...(live ? { color: BRIGHT, bold: true } : { color: FRAME }) },
+          { t: padCells(readoutOf(a), durW, 'right'), ...(live ? { color: BRIGHT, bold: true } : { color: FRAME }) },
           sp(2),
-          { t: padCells(tokOf(a), runTokW, 'right'), color: FRAME },
+          { t: padCells(metaOf(a), runTokW, 'right'), color: FRAME },
         ],
         inner,
       )
-      return {
-        h: 1,
-        node: (
-          pressRow(segs, `role-run-${n}`, () => ctx.open(a.id, 'roleDetail'), true)
-        ),
-      }
+      return pressLine(segs, `role-run-${n}`, () => ctx.open(a.id, 'roleDetail'), true)
     }
 
     const top: Line[] = [head, ...groups.map(modelRow), [{ t: '─'.repeat(inner), color: MUTED }]]
@@ -1775,15 +1724,13 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   }
 
   const fleetDetailBlock = (s: FleetSession): Block => {
-    const labelW = 9
     const inner = cols - 4
-    const field = (label: string, value: Seg[]): Seg[] => [{ t: padCells(label, labelW), color: FRAME }, ...value]
     const orNone = (text: string | undefined, color: string): Seg => (text ? { t: text, color } : { t: tr('common.none'), color: FRAME })
     // a paragraph under its label: wrapped to the card, at most `max` lines
     const para = (label: string, text: string | undefined, max: number, color: string): Seg[][] => {
-      const wrapped = wrapCells(text ?? '', Math.max(1, inner - labelW), max)
+      const wrapped = wrapCells(text ?? '', Math.max(1, inner - FIELD_W), max)
       if (wrapped.length === 0) return [field(label, [orNone(undefined, color)])]
-      return wrapped.map((l, i) => [{ t: padCells(i === 0 ? label : '', labelW), color: FRAME }, { t: l, color }])
+      return wrapped.map((l, i) => field(i === 0 ? label : '', [{ t: l, color }]))
     }
     const family = s.model ? nameFamilyOf(s.model) : undefined
     // one line however many herdr wrote on stderr
@@ -2105,12 +2052,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
           ? [{ t: r.error, color: MUTED }]
           : [{ t: relTime(cm.now - (r.time ?? 0)), color: FRAME }]
       const repo = r.repo
-      out.push({
-        h: 1,
-        node: (
-          pressRow(leftRight(left, right, inner), `cm-repo-${repo}`, () => cm.openRepo(repo))
-        ),
-      })
+      out.push(pressLine(leftRight(left, right, inner), `cm-repo-${repo}`, () => cm.openRepo(repo)))
     }
     if (list.more > 0) out.push([{ t: tr('repo.more', { n: list.more }), color: FRAME }])
     return out
@@ -2123,22 +2065,10 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     const head = leftRight([title(TAB_ICON.changes, tr('tab.changes'), PRIMARY)], cv.mode === 'commits' ? [] : [{ t: tr('changes.files', { n: files }), color: FRAME }], inner)
     const modeRow = (
       <Box flexDirection="row" gap={TAB_GAP}>
-        {CHANGE_MODES.map(m => (
-          <Button key={`chg-mode-${m.mode}`} plain onPress={() => ctx.setChangesMode?.(m.mode)}>
-            {m.mode === cv.mode ? (
-              <Text bold inverse color={ACCENT}>
-                {m.label}
-              </Text>
-            ) : (
-              <Text color={FRAME}>{m.label}</Text>
-            )}
-          </Button>
-        ))}
-        {cv.mode !== 'session' ? (
-          <Button key="chg-refresh" plain onPress={() => (cv.mode === 'commits' ? ctx.commits?.refreshList() : ctx.refreshChanges?.())}>
-            <Text color={FRAME}>{tr('common.refresh')}</Text>
-          </Button>
-        ) : null}
+        {CHANGE_MODES.map(m => chip(`chg-mode-${m.mode}`, m.label, () => ctx.setChangesMode?.(m.mode), m.mode === cv.mode))}
+        {cv.mode !== 'session'
+          ? chip('chg-refresh', tr('common.refresh'), () => (cv.mode === 'commits' ? ctx.commits?.refreshList() : ctx.refreshChanges?.()))
+          : null}
       </Box>
     )
     const lines: Line[] = [head, { node: modeRow, h: 1 }]
@@ -2177,12 +2107,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
         sp(countW - segsWidth(countSegs(e))),
         ...countSegs(e),
       ]
-      return {
-        h: 1,
-        node: (
-          pressRow(clip(segs, inner), `chg-${e.key}`, () => ctx.openDiff?.(e.key))
-        ),
-      }
+      return pressLine(clip(segs, inner), `chg-${e.key}`, () => ctx.openDiff?.(e.key))
     }
     const body: Line[] = []
     if (cv.groups.length === 0) {
@@ -2219,6 +2144,23 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     return card({ w: cols, color: FRAME, lines }, height)
   }
 
+  // ‹ i / n › over a set of files, each end a press that goes nowhere past the last
+  const stepper = (keys: string, at: number, total: number, open: (i: number) => void): Line =>
+    rowOf(
+      <Box flexDirection="row" gap={TAB_GAP}>
+        {chip(`${keys}-prev`, '‹', () => open(at - 1))}
+        <Text color={FRAME}>{`${at + 1} / ${total}`}</Text>
+        {chip(`${keys}-next`, '›', () => open(at + 1))}
+      </Box>,
+    )
+
+  const mutedLine = (t: string): Seg[] => [{ t, color: MUTED }]
+  // the lines of what git answered: a word while it works, or why it failed
+  const answered = <T,>(x: T | Failed | undefined, linesOf: (x: T) => Line[], waiting = tr('common.loading')): Line[] =>
+    x === undefined ? [mutedLine(waiting)] : isFailed(x) ? [mutedLine(x.error)] : linesOf(x)
+  // a page's one card: `room` rows tall at least, taller when its lines are
+  const pageCard = (lines: Line[], room: number): Block => card({ w: cols, color: FRAME, lines }, Math.max(room, 2 + lines.length))
+
   // One file's diff, `room` rows tall at least and taller when the diff is: its path, who
   // changed it, its counts and the mode, ‹ › to the files listed beside it, then the diff
   // with line numbers.
@@ -2230,30 +2172,11 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     const right: Seg[] = [...changeActor(e.actors), sp(2), ...countSegs(e), sp(2), { t: mode, color: FRAME }]
     const pathW = Math.max(1, inner - segsWidth(right) - 1)
     const head = leftRight([{ t: tailCells(`${g.name}/${e.label}`, pathW), color: PRIMARY, bold: true }], right, inner)
-    const step = (by: number) => () => {
-      const next = diffOrder[diffAt + by]
+    const nav = stepper('diff', diffAt, diffOrder.length, i => {
+      const next = diffOrder[i]
       if (next) ctx.openDiff?.(next.e.key)
-    }
-    const nav = (
-      <Box flexDirection="row" gap={TAB_GAP}>
-        <Button key="diff-prev" plain onPress={step(-1)}>
-          <Text color={FRAME}>‹</Text>
-        </Button>
-        <Text color={FRAME}>{`${diffAt + 1} / ${diffOrder.length}`}</Text>
-        <Button key="diff-next" plain onPress={step(1)}>
-          <Text color={FRAME}>›</Text>
-        </Button>
-      </Box>
-    )
-    const rows = ctx.diff?.rows
-    const body: Line[] =
-      rows === undefined
-        ? [[{ t: tr('common.computing'), color: MUTED }]]
-        : isFailed(rows)
-          ? [[{ t: rows.error, color: MUTED }]]
-          : diffLines(rows, inner)
-    const lines: Line[] = [head, { node: nav, h: 1 }, ...body]
-    return card({ w: cols, color: FRAME, lines }, Math.max(room, 2 + lines.length))
+    })
+    return pageCard([head, nav, ...answered(ctx.diff?.rows, rows => diffLines(rows, inner), tr('common.computing'))], room)
   }
 
   const refSeg = (ref: RefLabel): Seg =>
@@ -2342,27 +2265,11 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     const fit = TAB_FITS.find(f => rowWidth(REPO_VIEWS, f) <= inner) ?? narrowest
     let views = REPO_VIEWS
     while (views.length > 0 && rowWidth(views, fit) > inner) views = views.slice(0, -1)
-    return {
-      h: 1,
-      node: (
-        <Box flexDirection="row" gap={fit.gap}>
-          {views.map(v => {
-            const label = labelOf(v, fit)
-            return (
-              <Button key={`cm-view-${v.view}`} plain onPress={() => cm.setView(v.view)}>
-                {v.view === r.view ? (
-                  <Text bold inverse color={ACCENT}>
-                    {label}
-                  </Text>
-                ) : (
-                  <Text color={FRAME}>{label}</Text>
-                )}
-              </Button>
-            )
-          })}
-        </Box>
-      ),
-    }
+    return rowOf(
+      <Box flexDirection="row" gap={fit.gap}>
+        {views.map(v => chip(`cm-view-${v.view}`, labelOf(v, fit), () => cm.setView(v.view), v.view === r.view))}
+      </Box>,
+    )
   }
 
   // The branches in groups: ◉ the current one, 進行中 (● the local ones), then 只在遠端 (the
@@ -2370,9 +2277,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   // name (12 to 40% of the width, cut first), ↑ ↓ against the upstream, gone when it was
   // deleted, 無 upstream, 已 merge (whole), the subject when it fits and the age; a row opens
   // the branch's tree.
-  const branchLines = (b: BranchList | Failed | undefined, cm: CommitsCtx, inner: number, open: { remote: boolean; gone: boolean }): Line[] => {
-    if (b === undefined) return [[{ t: tr('common.loading'), color: MUTED }]]
-    if (isFailed(b)) return [[{ t: b.error, color: MUTED }]]
+  const branchLines = (b: BranchList, cm: CommitsCtx, inner: number, open: { remote: boolean; gone: boolean }): Line[] => {
     if (b.total === 0) return [[{ t: tr('branch.none'), color: MUTED }]]
     const statusOf = (r: BranchRow): Seg[] =>
       [
@@ -2408,12 +2313,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
       const room = inner - segsWidth(fixed) - segsWidth(right) - 2
       const left: Seg[] = room >= 8 ? [...fixed, sp(1), { t: fitCells(r.subject, room), color: FRAME }] : fixed
       const ref = r.ref
-      return {
-        h: 1,
-        node: (
-          pressRow(leftRight(left, right, inner), `cm-branch-${ref}`, () => cm.openBranch(ref))
-        ),
-      }
+      return pressLine(leftRight(left, right, inner), `cm-branch-${ref}`, () => cm.openBranch(ref))
     }
     const more = (n: number): Line[] => (n > 0 ? [[{ t: tr('branch.more', { n }), color: MUTED }]] : [])
     const out: Line[] = b.current ? [row(b.current)] : []
@@ -2426,12 +2326,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     ] as const) {
       if (g.rows.length === 0) continue
       const label = `${isOpen ? '▾' : '▸'} ${title} ${tr('branch.count', { n: g.rows.length + g.more })}${key === 'gone' ? tr('branch.goneNote') : ''}`
-      out.push({
-        h: 1,
-        node: (
-          pressRow([sp(1), { t: fitCells(label, inner - 1), color: MUTED }], `cm-branches-${key}`, () => toggle())
-        ),
-      })
+      out.push(pressLine([sp(1), { t: fitCells(label, inner - 1), color: MUTED }], `cm-branches-${key}`, () => toggle()))
       if (isOpen) out.push(...g.rows.map(row), ...more(g.more))
     }
     return out
@@ -2439,9 +2334,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
 
   // The stashes, shared by every worktree of the repo: stash@{n}, the branch it was made on,
   // its message and age; a row opens its diff.
-  const stashLines = (s: StashInfo[] | Failed | undefined, cm: CommitsCtx, inner: number): Line[] => {
-    if (s === undefined) return [[{ t: tr('common.loading'), color: MUTED }]]
-    if (isFailed(s)) return [[{ t: s.error, color: MUTED }]]
+  const stashLines = (s: StashInfo[], cm: CommitsCtx, inner: number): Line[] => {
     const out: Line[] = [[{ t: tr('stash.shared'), color: MUTED }]]
     if (s.length === 0) return [...out, [{ t: tr('stash.none'), color: MUTED }]]
     for (const x of s) {
@@ -2453,12 +2346,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
         { t: x.message },
       ]
       const sha = x.sha
-      out.push({
-        h: 1,
-        node: (
-          pressRow(leftRight(left, [{ t: fmtAgo(cm.now - x.time), color: FRAME }], inner), `cm-stash-${sha}`, () => cm.openStash(sha))
-        ),
-      })
+      out.push(pressLine(leftRight(left, [{ t: fmtAgo(cm.now - x.time), color: FRAME }], inner), `cm-stash-${sha}`, () => cm.openStash(sha)))
     }
     return out
   }
@@ -2466,9 +2354,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   // The worktrees: ◉ the repo's own, its branch (or the detached sha), its uncommitted files,
   // 已不存在 when pruned, locked, agent for a subagent's; a row (not a pruned one) opens its tree.
   // A long path is cut first, from its start, then the branch: the marks after them stay.
-  const worktreeLines = (w: WorktreeRow[] | Failed | undefined, cm: CommitsCtx, inner: number): Line[] => {
-    if (w === undefined) return [[{ t: tr('common.loading'), color: MUTED }]]
-    if (isFailed(w)) return [[{ t: w.error, color: MUTED }]]
+  const worktreeLines = (w: WorktreeRow[], cm: CommitsCtx, inner: number): Line[] => {
     if (w.length === 0) return [[{ t: tr('worktree.none'), color: MUTED }]]
     return w.map(x => {
       const lead: Seg[] = [sp(1), { t: `${x.main ? COMMIT_ICON.head : COMMIT_ICON.node} `, color: x.main ? ACCENT : SUCCESS }]
@@ -2492,12 +2378,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
       ]
       if (x.prunable) return clip(segs, inner)
       const path = x.path
-      return {
-        h: 1,
-        node: (
-          pressRow(clip(segs, inner), `cm-wt-${path}`, () => cm.openWorktree(path))
-        ),
-      }
+      return pressLine(clip(segs, inner), `cm-wt-${path}`, () => cm.openWorktree(path))
     })
   }
 
@@ -2505,52 +2386,39 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   // when not pushed, subject, refs when wide enough and age; a row opens the commit's diff page.
   // The lanes, sha and ↑ are never cut; refs take at most half of what is left, the subject
   // the rest, cut first.
-  const logLines = (t: RepoPage['tree'], cm: CommitsCtx, inner: number): Line[] => {
-    const lines: Line[] = []
-    if (t === undefined) lines.push([{ t: tr('common.loading'), color: MUTED }])
-    else if (isFailed(t)) lines.push([{ t: t.error, color: MUTED }])
-    else if (t.commits.length === 0) lines.push([{ t: tr('repo.noCommits'), color: MUTED }])
-    else {
-      const list = commitRows(t, cm.startedAt)
-      const gw = graphWidth(list.map(r => r.graph))
-      const withRefs = inner >= 60
-      for (const r of list) {
-        const graph: Seg[] = [
-          ...r.graph.cells.map(c => ({ t: c.ch, color: laneColor(c.lane) })),
-          ...(r.graph.overflow ? [{ t: '…', color: MUTED }] : []),
-        ]
-        const shaSeg: Seg = { t: r.commit.sha.slice(0, 7), color: r.session ? ACCENT : FRAME, ...(r.session ? { bold: true } : {}) }
-        const fixed: Seg[] = [
-          ...graph,
-          sp(gw - segsWidth(graph) + 1),
-          shaSeg,
-          { t: r.unpushed ? '↑' : ' ', color: ACCENT, bold: true },
-          sp(1),
-        ]
-        const rest = Math.max(0, inner - segsWidth(fixed))
-        const right: Seg[] = clip(
-          [...(withRefs ? refSegs(r.refs, Math.floor(rest / 2)) : []), { t: fmtAgo(cm.now - r.commit.time), color: FRAME }],
-          Math.max(0, rest - 1),
-        )
-        const left: Seg[] = [...fixed, { t: r.commit.subject }]
-        const sha = r.commit.sha
-        lines.push({
-          h: 1,
-          node: (
-            pressRow(leftRight(left, right, inner), `cm-commit-${sha}`, () => cm.openCommit(sha), false, shaSeg)
-          ),
-        })
-      }
-    }
-    return lines
+  const logLines = (t: CommitTree, cm: CommitsCtx, inner: number): Line[] => {
+    if (t.commits.length === 0) return [mutedLine(tr('repo.noCommits'))]
+    const list = commitRows(t, cm.startedAt)
+    const gw = graphWidth(list.map(r => r.graph))
+    const withRefs = inner >= 60
+    return list.map(r => {
+      const graph: Seg[] = [
+        ...r.graph.cells.map(c => ({ t: c.ch, color: laneColor(c.lane) })),
+        ...(r.graph.overflow ? [{ t: '…', color: MUTED }] : []),
+      ]
+      const shaSeg: Seg = { t: r.commit.sha.slice(0, 7), color: r.session ? ACCENT : FRAME, ...(r.session ? { bold: true } : {}) }
+      const fixed: Seg[] = [
+        ...graph,
+        sp(gw - segsWidth(graph) + 1),
+        shaSeg,
+        { t: r.unpushed ? '↑' : ' ', color: ACCENT, bold: true },
+        sp(1),
+      ]
+      const rest = Math.max(0, inner - segsWidth(fixed))
+      const right: Seg[] = clip(
+        [...(withRefs ? refSegs(r.refs, Math.floor(rest / 2)) : []), { t: fmtAgo(cm.now - r.commit.time), color: FRAME }],
+        Math.max(0, rest - 1),
+      )
+      const left: Seg[] = [...fixed, { t: r.commit.subject }]
+      const sha = r.commit.sha
+      return pressLine(leftRight(left, right, inner), `cm-commit-${sha}`, () => cm.openCommit(sha), false, shaSeg)
+    })
   }
 
   // One repo: its name, branch and ↑, its remotes and fetch, the sub-tabs, then the sub-page
   // shown; `room` rows tall at least and taller when the page is.
-  const commitTreeBlock = (room: number, cm: CommitsCtx): Block => {
+  const commitTreeBlock = (room: number, cm: CommitsCtx, shownRepo: RepoPage): Block => {
     const inner = cols - 4
-    const shownRepo = cm.repo
-    if (!shownRepo) return card({ w: cols, color: FRAME, lines: [] }, Math.max(3, room))
     const t = shownRepo.tree
     const ready = t !== undefined && !isFailed(t) ? t : undefined
     const head = leftRight(
@@ -2562,12 +2430,16 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
       ready ? [{ t: `${ready.commits.length} commits`, color: FRAME }] : [],
       inner,
     )
-    const lines: Line[] = [head, ...remoteLines(shownRepo, cm, inner), viewRow(shownRepo, cm, inner)]
-    if (shownRepo.view === 'branches') lines.push(...branchLines(shownRepo.branches, cm, inner, { remote: shownRepo.remoteOpen, gone: shownRepo.goneOpen }))
-    else if (shownRepo.view === 'stash') lines.push(...stashLines(shownRepo.stashes, cm, inner))
-    else if (shownRepo.view === 'worktrees') lines.push(...worktreeLines(shownRepo.worktrees, cm, inner))
-    else lines.push(...logLines(t, cm, inner))
-    return card({ w: cols, color: FRAME, lines }, Math.max(room, 2 + lines.length))
+    const { view: sub, remoteOpen: remote, goneOpen: gone } = shownRepo
+    const body =
+      sub === 'branches'
+        ? answered(shownRepo.branches, b => branchLines(b, cm, inner, { remote, gone }))
+        : sub === 'stash'
+          ? answered(shownRepo.stashes, x => stashLines(x, cm, inner))
+          : sub === 'worktrees'
+            ? answered(shownRepo.worktrees, w => worktreeLines(w, cm, inner))
+            : answered(t, x => logLines(x, cm, inner))
+    return pageCard([head, ...remoteLines(shownRepo, cm, inner), viewRow(shownRepo, cm, inner), ...body], room)
   }
 
   // One file of a set at a time: the set's title, the file and its counts, ‹ › to the set's
@@ -2579,7 +2451,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     file: NumstatRow | undefined,
     rows: DiffRow[] | Failed | undefined,
     open: (path: string) => void,
-    keys: { prev: string; next: string },
+    keys: string,
     empty: string,
   ): Block => {
     const inner = cols - 4
@@ -2593,53 +2465,29 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
         ? [{ t: tr('common.binary'), color: MUTED }]
         : [{ t: `+${file.add}`, color: SUCCESS }, sp(1), { t: `−${file.del}`, color: ERROR }]
       lines.push(leftRight([{ t: tailCells(file.path, Math.max(1, inner - segsWidth(counts) - 1)), color: BRIGHT }], counts, inner))
-      const step = (by: number) => () => {
-        const next = files[at + by]
-        if (next) open(next.path)
-      }
-      lines.push({
-        h: 1,
-        node: (
-          <Box flexDirection="row" gap={TAB_GAP}>
-            <Button key={keys.prev} plain onPress={step(-1)}>
-              <Text color={FRAME}>‹</Text>
-            </Button>
-            <Text color={FRAME}>{`${at + 1} / ${files.length}`}</Text>
-            <Button key={keys.next} plain onPress={step(1)}>
-              <Text color={FRAME}>›</Text>
-            </Button>
-          </Box>
-        ),
-      })
-      if (rows === undefined) lines.push([{ t: tr('common.computing'), color: MUTED }])
-      else if (isFailed(rows)) lines.push([{ t: rows.error, color: MUTED }])
-      else lines.push(...diffLines(rows, inner))
+      lines.push(
+        stepper(keys, at, files.length, i => {
+          const next = files[i]
+          if (next) open(next.path)
+        }),
+        ...answered(rows, x => diffLines(x, inner), tr('common.computing')),
+      )
     }
-    return card({ w: cols, color: FRAME, lines }, Math.max(room, 2 + lines.length))
+    return pageCard(lines, room)
   }
 
-  // One commit's diff against its first parent (a root commit whole).
-  const commitDiffBlock = (room: number, cm: CommitsCtx): Block => {
-    const d = cm.diff
-    if (!d) return card({ w: cols, color: FRAME, lines: [] }, Math.max(3, room))
+  // One commit's diff against its first parent (a root commit whole), or one stash's: tracked
+  // files against its base, untracked ones whole.
+  const setDiffBlock = (room: number, cm: CommitsCtx): Block => {
+    const [d, name, words, open, keys, empty] = cm.stashDiff
+      ? ([cm.stashDiff, cm.stashDiff.stash.name, cm.stashDiff.stash.message, cm.openStashFile, 'sdiff', tr('stash.noFiles')] as const)
+      : ([cm.diff, cm.diff?.commit.sha.slice(0, 7) ?? '', cm.diff?.commit.subject ?? '', cm.openFile, 'cdiff', tr('commit.noFiles')] as const)
     const head = leftRight(
-      [{ t: d.commit.sha.slice(0, 7), color: ACCENT, bold: true }, sp(1), { t: d.commit.subject, color: PRIMARY, bold: true }],
+      [{ t: name, color: ACCENT, bold: true }, sp(1), { t: words, color: PRIMARY, bold: true }],
       [{ t: cm.repo?.name ?? '', color: FRAME }],
       cols - 4,
     )
-    return fileDiffBlock(room, head, d.files, d.file, d.rows, cm.openFile, { prev: 'cdiff-prev', next: 'cdiff-next' }, tr('commit.noFiles'))
-  }
-
-  // One stash's diff: tracked files against its base, untracked ones whole.
-  const stashDiffBlock = (room: number, cm: CommitsCtx): Block => {
-    const d = cm.stashDiff
-    if (!d) return card({ w: cols, color: FRAME, lines: [] }, Math.max(3, room))
-    const head = leftRight(
-      [{ t: d.stash.name, color: ACCENT, bold: true }, sp(1), { t: d.stash.message, color: PRIMARY, bold: true }],
-      [{ t: cm.repo?.name ?? '', color: FRAME }],
-      cols - 4,
-    )
-    return fileDiffBlock(room, head, d.files, d.file, d.rows, cm.openStashFile, { prev: 'sdiff-prev', next: 'sdiff-next' }, tr('stash.noFiles'))
+    return fileDiffBlock(room, head, d?.files, d?.file, d?.rows, open, keys, empty)
   }
 
   // ---- 任務 ---------------------------------------------------------------
@@ -2821,12 +2669,10 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     blocks.push(changesBlock(left()))
   } else if (page === 'changeDiff') {
     blocks.push(diffBlock(left()))
-  } else if (page === 'commitTree' && ctx.commits) {
-    blocks.push(commitTreeBlock(left(), ctx.commits))
-  } else if (page === 'commitDiff' && ctx.commits) {
-    blocks.push(commitDiffBlock(left(), ctx.commits))
-  } else if (page === 'stashDiff' && ctx.commits) {
-    blocks.push(stashDiffBlock(left(), ctx.commits))
+  } else if (page === 'commitTree' && ctx.commits?.repo) {
+    blocks.push(commitTreeBlock(left(), ctx.commits, ctx.commits.repo))
+  } else if ((page === 'commitDiff' || page === 'stashDiff') && ctx.commits) {
+    blocks.push(setDiffBlock(left(), ctx.commits))
   } else if (page === 'tasks') {
     blocks.push(tasksBlock(left()))
   } else if (page === 'lessons') {

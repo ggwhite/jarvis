@@ -169,6 +169,18 @@ export function costAt(t: Tokens, family: Family): number {
   )
 }
 
+// What a turn's usage cost on `model`; undefined for one that is unpriced.
+export function costOf(model: string, u: NonNullable<Completion['usage']>): number | undefined {
+  const family = familyOf(model)
+  const tokens = {
+    input: u.input_tokens ?? 0,
+    output: u.output_tokens ?? 0,
+    cacheRead: u.cache_read_input_tokens ?? 0,
+    cacheWrite: u.cache_creation_input_tokens ?? 0,
+  }
+  return family && costAt(tokens, family)
+}
+
 export type Group = { label: string; family?: Family; count: number }
 
 export type Summary = {
@@ -992,8 +1004,12 @@ export function buildCockpit(state: JarvisState, now: number): Cockpit {
   }
 }
 
+// plain ASCII, a cell each: most of what is drawn
+const NARROW = /^[\x20-\x7e]*$/
+
 // Terminal cells a string takes: CJK and full-width forms take two, marks none.
 export function cellWidth(text: string): number {
+  if (NARROW.test(text)) return text.length
   let w = 0
   for (const ch of text) {
     const c = ch.codePointAt(0) ?? 0
@@ -1017,6 +1033,7 @@ export function cellWidth(text: string): number {
 export function fitCells(text: string, width: number): string {
   if (width <= 0) return ''
   if (cellWidth(text) <= width) return text
+  if (NARROW.test(text)) return `${text.slice(0, width - 1)}…`
   let out = ''
   let used = 0
   for (const ch of text) {
