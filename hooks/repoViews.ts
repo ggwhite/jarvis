@@ -46,11 +46,19 @@ export type WorktreeInfo = { path: string; head: string; branch?: string; detach
 // `dirty`: its uncommitted files, absent when git was not asked (pruned, bare) or failed
 export type WorktreeRow = WorktreeInfo & { name: string; main: boolean; agent: boolean; dirty?: number }
 
-export function shortRef(ref: string): string {
-  if (ref.startsWith('refs/heads/')) return ref.slice('refs/heads/'.length)
-  if (ref.startsWith('refs/remotes/')) return ref.slice('refs/remotes/'.length)
-  return ref
-}
+export const shortRef = (ref: string): string => ref.replace(/^refs\/(?:heads|remotes)\//, '')
+
+// ---- what every git answer is split by ----
+
+// a text's lines trimmed, the blank ones left out
+export const linesOf = (text: string): string[] => text.split('\n').map(s => s.trim()).filter(s => s !== '')
+
+// The records of a `%x00`-parted, `%x1e`-ended format; one with fewer than `min` fields is left out.
+export const recordsOf = (stdout: string, min: number): string[][] =>
+  stdout.split('\x1e').map(rec => rec.replace(/^\n+/, '').split('\x00')).filter(f => f.length >= min)
+
+// a commit time in seconds, as ms; 0 when it is no number
+export const unixMs = (ct: string): number => Number(ct) * 1000 || 0
 
 // `remote -v`: each remote once, by its fetch line; anything after `(fetch)` (a partial
 // clone's filter) is not the URL
@@ -68,19 +76,15 @@ export function parseRemotes(stdout: string): Remote[] {
 // `%(upstream:track,nobracket)`: empty, `ahead N`, `behind N`, `ahead N, behind M` or `gone`
 export function parseTrack(s: string): Track {
   if (s.trim() === 'gone') return { ahead: 0, behind: 0, gone: true }
-  const a = /ahead (\d+)/.exec(s)
-  const b = /behind (\d+)/.exec(s)
-  return { ahead: a ? Number(a[1]) : 0, behind: b ? Number(b[1]) : 0, gone: false }
+  const count = (word: RegExp) => Number(word.exec(s)?.[1] ?? 0)
+  return { ahead: count(/ahead (\d+)/), behind: count(/behind (\d+)/), gone: false }
 }
 
 export function parseBranchRefs(stdout: string): BranchRef[] {
-  return stdout.split('\x1e').flatMap(rec => {
-    const f = rec.replace(/^\n+/, '').split('\x00')
-    const [ref = '', upstream = '', track = '', ct = '', sha = '', head = '', ...subject] = f
-    if (f.length < 7 || !ref.startsWith('refs/')) return []
+  return recordsOf(stdout, 7).flatMap(([ref = '', upstream = '', track = '', ct = '', sha = '', head = '', ...subject]) => {
     // a remote's HEAD only points at one of its branches
-    if (/^refs\/remotes\/[^/]+\/HEAD$/.test(ref)) return []
-    return [{ ref, upstream, track, time: Number(ct) * 1000 || 0, sha, head: head === '*', subject: subject.join(' ') }]
+    if (!ref.startsWith('refs/') || /^refs\/remotes\/[^/]+\/HEAD$/.test(ref)) return []
+    return [{ ref, upstream, track, time: unixMs(ct), sha, head: head === '*', subject: subject.join(' ') }]
   })
 }
 
@@ -121,13 +125,11 @@ export function branchRows(refs: readonly BranchRef[], merged: ReadonlySet<strin
 // `stash list --format=%H%x00%gd%x00%ct%x00%gs%x1e`; `%gs` is `WIP on <branch>: <sha> <subject>`
 // or `On <branch>: <message>` (a branch name holds no `:`)
 export function parseStashes(stdout: string): StashInfo[] {
-  return stdout.split('\x1e').flatMap(rec => {
-    const f = rec.replace(/^\n+/, '').split('\x00')
-    const [sha = '', name = '', ct = '', ...gs] = f
-    if (f.length < 4 || !/^[0-9a-f]{7,}$/.test(sha)) return []
+  return recordsOf(stdout, 4).flatMap(([sha = '', name = '', ct = '', ...gs]) => {
+    if (!/^[0-9a-f]{7,}$/.test(sha)) return []
     const subject = gs.join(' ')
     const m = /^(?:WIP on|On) ([^:]*): ?(.*)$/s.exec(subject)
-    return [{ sha, name, time: Number(ct) * 1000 || 0, branch: m?.[1] ?? '', message: m ? (m[2] ?? '') : subject }]
+    return [{ sha, name, time: unixMs(ct), branch: m?.[1] ?? '', message: m ? (m[2] ?? '') : subject }]
   })
 }
 

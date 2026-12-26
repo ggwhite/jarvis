@@ -1,9 +1,8 @@
 import { dirOf } from './changes'
-import type { ChangesIo } from './changes'
-import { GIT, answered, parseDiff, parseNumstatZ } from './gitDiff'
-import type { DiffRow, Failed, NumstatRow } from './gitDiff'
+import { GIT, answered, diffOf, failed, git, gitLine, parseNumstatZ } from './gitDiff'
+import type { DiffRow, Failed, NumstatRow, Run } from './gitDiff'
 import { t } from './i18n'
-import { shortRef } from './repoViews'
+import { linesOf, recordsOf, shortRef, unixMs } from './repoViews'
 
 export const FIND = '/usr/bin/find'
 // how deep under the session directory a repo's .git is looked for
@@ -42,14 +41,11 @@ export function parseFound(stdout: string): string[] {
   return [...out].sort()
 }
 
-export async function findRepos(io: Pick<ChangesIo, 'run'>, cwd: string): Promise<string[] | Failed> {
-  if (cwd === '') return { error: t('repo.notFound') }
-  const r = await io.run(findArgv(cwd))
-  if (r === undefined) return { error: t('repo.notFound') }
-  const repos = parseFound(r.stdout)
+export async function findRepos(io: Run, cwd: string): Promise<string[] | Failed> {
+  const r = cwd === '' ? undefined : await io.run(findArgv(cwd))
+  const repos = parseFound(r?.stdout ?? '')
   // find exits 1 on a directory it may not read, what it found still printed
-  if (repos.length === 0 && r.exitCode !== 0) return { error: t('repo.notFound') }
-  return repos
+  return repos.length === 0 && r?.exitCode !== 0 ? { error: t('repo.notFound') } : repos
 }
 
 export function parseRefs(d: string): string[] {
@@ -57,11 +53,9 @@ export function parseRefs(d: string): string[] {
 }
 
 export function parseLog(stdout: string): CommitInfo[] {
-  return stdout.split('\x1e').flatMap(rec => {
-    const f = rec.replace(/^\n+/, '').split('\x00')
-    const [sha = '', parents = '', author = '', ct = '', refs = '', ...subject] = f
-    if (f.length < 6 || !/^[0-9a-f]{7,}$/.test(sha)) return []
-    return [{ sha, parents: parents.split(' ').filter(p => p !== ''), author, time: Number(ct) * 1000 || 0, refs: parseRefs(refs), subject: subject.join(' ') }]
+  return recordsOf(stdout, 6).flatMap(([sha = '', parents = '', author = '', ct = '', refs = '', ...subject]) => {
+    if (!/^[0-9a-f]{7,}$/.test(sha)) return []
+    return [{ sha, parents: parents.split(' ').filter(p => p !== ''), author, time: unixMs(ct), refs: parseRefs(refs), subject: subject.join(' ') }]
   })
 }
 
@@ -71,20 +65,15 @@ const headBranch = (refs: readonly string[]): string | undefined => {
 }
 
 // the branch HEAD is on, its short sha when detached; the logged commits may not reach HEAD
-const headName = async (io: Pick<ChangesIo, 'run'>, repo: string): Promise<string | undefined> => {
-  const b = await io.run([GIT, '-C', repo, 'symbolic-ref', '--short', '-q', 'HEAD'])
-  if (b?.exitCode === 0 && b.stdout.trim() !== '') return b.stdout.trim()
-  const s = await io.run([GIT, '-C', repo, 'rev-parse', '--short', 'HEAD'])
-  return s?.exitCode === 0 && s.stdout.trim() !== '' ? s.stdout.trim() : undefined
-}
+const headName = async (io: Run, repo: string): Promise<string | undefined> =>
+  (await gitLine(io, repo, 'symbolic-ref', '--short', '-q', 'HEAD')) || (await gitLine(io, repo, 'rev-parse', '--short', 'HEAD')) || undefined
 
-export async function repoSummary(io: Pick<ChangesIo, 'run'>, repo: string): Promise<RepoSummary | Failed> {
-  const r = await io.run([GIT, '-C', repo, 'log', '-1', '--decorate=full', '--format=%ct%x00%h%x00%D', 'HEAD'])
-  if (!answered(r)) return { error: t('err.failed', { what: 'git log' }) }
+export async function repoSummary(io: Run, repo: string): Promise<RepoSummary | Failed> {
+  const r = await git(io, repo, 'log', '-1', '--decorate=full', '--format=%ct%x00%h%x00%D', 'HEAD')
+  if (!answered(r)) return failed('git log')
   const [ct = '', short = '', refs = ''] = r.stdout.replace(/\n+$/, '').split('\x00')
-  const a = await io.run([GIT, '-C', repo, 'rev-list', '--count', '@{u}..HEAD'])
-  const ahead = a?.exitCode === 0 ? Number(a.stdout.trim()) || 0 : undefined
-  return { branch: headBranch(parseRefs(refs)) ?? short, ...(ahead !== undefined ? { ahead } : {}), time: Number(ct) * 1000 || 0 }
+  const ahead = await gitLine(io, repo, 'rev-list', '--count', '@{u}..HEAD')
+  return { branch: headBranch(parseRefs(refs)) ?? short, ...(ahead !== undefined ? { ahead: Number(ahead) || 0 } : {}), time: unixMs(ct) }
 }
 
 // `ref`: a full refname to log instead of HEAD, with its own upstream (a remote branch has none);
@@ -92,20 +81,19 @@ export async function repoSummary(io: Pick<ChangesIo, 'run'>, repo: string): Pro
 const upstreamSpec = (ref: string | undefined): string | undefined =>
   ref === undefined ? '@{u}' : ref.startsWith('refs/heads/') ? `${shortRef(ref)}@{u}` : undefined
 
-export async function commitTreeOf(io: Pick<ChangesIo, 'run'>, repo: string, ref?: string): Promise<CommitTree | Failed> {
+export async function commitTreeOf(io: Run, repo: string, ref?: string): Promise<CommitTree | Failed> {
   const tip = ref ?? 'HEAD'
   const spec = upstreamSpec(ref)
-  const u = spec === undefined ? undefined : await io.run([GIT, '-C', repo, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', spec])
-  const upstream = u?.exitCode === 0 && u.stdout.trim() !== '' ? u.stdout.trim() : undefined
-  const r = await io.run([GIT, '-C', repo, 'log', '--topo-order', '--decorate=full', '-n', String(MAX_COMMITS), LOG_FORMAT, tip, ...(upstream ? [upstream] : [])])
-  if (!answered(r)) return { error: t('err.failed', { what: 'git log' }) }
+  const upstream = (spec && (await gitLine(io, repo, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', spec))) || undefined
+  const r = await git(io, repo, 'log', '--topo-order', '--decorate=full', '-n', String(MAX_COMMITS), LOG_FORMAT, tip, ...(upstream ? [upstream] : []))
+  if (!answered(r)) return failed('git log')
   const commits = parseLog(r.stdout)
   let unpushed: string[] = []
   let unpushedFailed = false
   if (upstream !== undefined) {
-    const p = await io.run([GIT, '-C', repo, 'rev-list', `${upstream}..${tip}`])
-    if (p?.exitCode === 0) unpushed = p.stdout.split('\n').map(s => s.trim()).filter(s => s !== '').slice(0, MAX_UNPUSHED)
-    else unpushedFailed = true
+    const p = await gitLine(io, repo, 'rev-list', `${upstream}..${tip}`)
+    unpushed = linesOf(p ?? '').slice(0, MAX_UNPUSHED)
+    unpushedFailed = p === undefined
   }
   const refs = commits.flatMap(c => c.refs)
   const branch =
@@ -113,28 +101,16 @@ export async function commitTreeOf(io: Pick<ChangesIo, 'run'>, repo: string, ref
   return { branch, ...(upstream !== undefined ? { upstream } : {}), ahead: unpushed.length, commits, unpushed, ...(unpushedFailed ? { unpushedFailed: true as const } : {}) }
 }
 
-export async function commitFiles(io: Pick<ChangesIo, 'run'>, repo: string, c: Pick<CommitInfo, 'sha' | 'parents'>): Promise<CommitFile[] | Failed> {
+// what prints a commit's change against its first parent; a root commit's is the whole of it
+const changeArgv = (repo: string, c: Pick<CommitInfo, 'sha' | 'parents'>, ...out: string[]): string[] => {
   const [p] = c.parents
-  const argv =
-    p === undefined
-      ? [GIT, '-C', repo, 'show', '--numstat', '-z', '--no-renames', '--format=', c.sha]
-      : [GIT, '-C', repo, 'diff', '--numstat', '-z', '--no-renames', p, c.sha]
-  const r = await io.run(argv)
-  if (!answered(r)) return { error: t('err.failed', { what: 'git diff' }) }
-  return parseNumstatZ(r.stdout.replace(/^\n+/, ''))
+  return [GIT, '-C', repo, ...(p === undefined ? ['show', ...out, '--no-renames', '--format='] : ['diff', ...out, '--no-renames', p]), c.sha]
 }
 
-export async function commitFileDiff(
-  io: Pick<ChangesIo, 'run'>,
-  repo: string,
-  c: Pick<CommitInfo, 'sha' | 'parents'>,
-  path: string,
-): Promise<DiffRow[] | Failed> {
-  const [p] = c.parents
-  const argv =
-    p === undefined
-      ? [GIT, '-C', repo, 'show', '--no-color', '--no-renames', '--format=', c.sha, '--', path]
-      : [GIT, '-C', repo, 'diff', '--no-color', '--no-renames', p, c.sha, '--', path]
-  const r = await io.run(argv)
-  return answered(r) ? parseDiff(r.stdout) : { error: t('err.failed', { what: 'git diff' }) }
+export async function commitFiles(io: Run, repo: string, c: Pick<CommitInfo, 'sha' | 'parents'>): Promise<CommitFile[] | Failed> {
+  const r = await io.run(changeArgv(repo, c, '--numstat', '-z'))
+  return answered(r) ? parseNumstatZ(r.stdout.replace(/^\n+/, '')) : failed('git diff')
 }
+
+export const commitFileDiff = (io: Run, repo: string, c: Pick<CommitInfo, 'sha' | 'parents'>, path: string): Promise<DiffRow[] | Failed> =>
+  diffOf(io, [...changeArgv(repo, c, '--no-color'), '--', path])
