@@ -10,19 +10,24 @@ export type Cell = { ch: string; fg?: string; bg?: string; bold?: boolean }
 // A picture two pixels per cell tall: each a color or nothing.
 export type Pixels = (string | undefined)[][]
 
-const rgbOf = (c: string): number[] => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16))
-
-const hexOf = (n: readonly number[]): string =>
-  `#${n.map(v => Math.round(Math.min(255, Math.max(0, v))).toString(16).padStart(2, '0').toUpperCase()).join('')}`
-
 const clamp01 = (x: number): number => (Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : 0)
+
+// every channel value as its two digits, and the colors already parsed: the same few are
+// mixed again on every frame
+const HEX = Array.from({ length: 256 }, (_, n) => n.toString(16).padStart(2, '0').toUpperCase())
+const RGB = new Map<string, number[]>()
+
+const rgbOf = (c: string): number[] => {
+  const rgb = RGB.get(c) ?? [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16))
+  RGB.set(c, rgb)
+  return rgb
+}
 
 // The color `t` of the way from `a` to `b`.
 export function mix(a: string, b: string, t: number): string {
-  const x = rgbOf(a)
   const y = rgbOf(b)
   const k = clamp01(t)
-  return hexOf(x.map((v, i) => v + ((y[i] ?? v) - v) * k))
+  return rgbOf(a).reduce((out, v, i) => out + HEX[Math.round(v + ((y[i] ?? v) - v) * k)], '#')
 }
 
 // `steps` colors between each two stops, every stop included once.
@@ -49,8 +54,9 @@ export const GAUGE_RAMP = ramp([THEME.frame, THEME.primary, THEME.bright], 4)
 export const BURN_RAMP = ramp([THEME.frame, THEME.primary, THEME.suitRed], 8)
 
 // Two rows of pixels to one row of cells: a half block in the top pixel's color, the
-// bottom one its background.
-export function pixelsToCells(px: Pixels): Cell[][] {
+// bottom one its background; two of one color a full block, or with `halves` the top half
+// over a background of the same.
+export function pixelsToCells(px: Pixels, halves = false): Cell[][] {
   const rows: Cell[][] = []
   for (let r = 0; r + 1 < px.length; r += 2) {
     const top = px[r] ?? []
@@ -59,10 +65,9 @@ export function pixelsToCells(px: Pixels): Cell[][] {
     for (let c = 0; c < Math.max(top.length, bot.length); c += 1) {
       const a = top[c]
       const b = bot[c]
-      if (a === undefined && b === undefined) row.push({ ch: ' ' })
-      else if (b === undefined) row.push({ ch: '▀', ...(a === undefined ? {} : { fg: a }) })
-      else if (a === undefined) row.push({ ch: '▄', fg: b })
-      else if (a === b) row.push({ ch: '█', fg: a })
+      if (a === undefined) row.push(b === undefined ? { ch: ' ' } : { ch: '▄', fg: b })
+      else if (b === undefined) row.push({ ch: '▀', fg: a })
+      else if (a === b && !halves) row.push({ ch: '█', fg: a })
       else row.push({ ch: '▀', fg: a, bg: b })
     }
     rows.push(row)
@@ -74,37 +79,42 @@ export type RingSpec = { w: number; h: number; rOut: number; rIn: number; tip: n
 export const RING_BIG: RingSpec = { w: 14, h: 14, rOut: 7, rIn: 4.4, tip: 0.04 }
 export const RING_SMALL: RingSpec = { w: 7, h: 6, rOut: 3.4, rIn: 1.6, tip: 0.06 }
 
+// Each pixel of a ring as its share of the turn clockwise from twelve o'clock, undefined off
+// the ring; worked out once a ring.
+const TURNS = new Map<RingSpec, (number | undefined)[][]>()
+
+function turnsOf(spec: RingSpec): (number | undefined)[][] {
+  const known = TURNS.get(spec)
+  if (known) return known
+  const turns = Array.from({ length: spec.h }, (_, y) =>
+    Array.from({ length: spec.w }, (__, x) => {
+      const dx = x + 0.5 - spec.w / 2
+      const dy = y + 0.5 - spec.h / 2
+      const d = Math.hypot(dx, dy)
+      return d < spec.rIn || d > spec.rOut ? undefined : (((Math.atan2(dx, -dy) / (2 * Math.PI)) % 1) + 1) % 1
+    }),
+  )
+  TURNS.set(spec, turns)
+  return turns
+}
+
 // A ring lit clockwise from twelve o'clock as far as `pct`: dark gold to warm white, a
 // bright tip, red all round when the window runs out before it resets; the rest muted.
 export function ringPixels(spec: RingSpec, pct: number, depleted: boolean): Pixels {
   const p = clamp01(pct)
-  const cx = spec.w / 2
-  const cy = spec.h / 2
-  const px: Pixels = []
-  for (let y = 0; y < spec.h; y += 1) {
-    const row: (string | undefined)[] = []
-    for (let x = 0; x < spec.w; x += 1) {
-      const dx = x + 0.5 - cx
-      const dy = y + 0.5 - cy
-      const d = Math.hypot(dx, dy)
-      if (d < spec.rIn || d > spec.rOut) {
-        row.push(undefined)
-        continue
-      }
-      const a = (((Math.atan2(dx, -dy) / (2 * Math.PI)) % 1) + 1) % 1
-      if (a >= p) row.push(THEME.muted)
-      else if (p - a < spec.tip) row.push(THEME.bright)
-      else row.push(depleted ? THEME.error : pick(GAUGE_RAMP, p > 0 ? a / p : 0))
-    }
-    px.push(row)
+  const colorAt = (a: number): string => {
+    if (a >= p) return THEME.muted
+    if (p - a < spec.tip) return THEME.bright
+    return depleted ? THEME.error : pick(GAUGE_RAMP, a / p)
   }
-  return px
+  return turnsOf(spec).map(row => row.map(a => (a === undefined ? undefined : colorAt(a))))
 }
 
 export type Overlay = { row: number; text: string; color: string; bold?: boolean }
 
-// Each overlay's text set centered on its row, in place.
-function setOverlay(cells: Cell[][], overlay: readonly Overlay[]): Cell[][] {
+// A ring's cells, each overlay's text set centered on its row.
+export function gaugeCells(spec: RingSpec, pct: number, depleted: boolean, overlay: readonly Overlay[]): Cell[][] {
+  const cells = pixelsToCells(ringPixels(spec, pct, depleted))
   for (const o of overlay) {
     const row = cells[o.row]
     if (!row) continue
@@ -117,47 +127,7 @@ function setOverlay(cells: Cell[][], overlay: readonly Overlay[]): Cell[][] {
   return cells
 }
 
-// A ring's cells, each overlay's text set centered on its row.
-export function gaugeCells(spec: RingSpec, pct: number, depleted: boolean, overlay: readonly Overlay[]): Cell[][] {
-  return setOverlay(pixelsToCells(ringPixels(spec, pct, depleted)), overlay)
-}
-
-export type RingPart = { share: number; color: string }
-
-// A ring cut into arcs clockwise from twelve o'clock, each part `share` of the turn in its
-// color, in order; what the parts leave over muted.
-export function partsRingPixels(spec: RingSpec, parts: readonly RingPart[]): Pixels {
-  const cx = spec.w / 2
-  const cy = spec.h / 2
-  const px: Pixels = []
-  for (let y = 0; y < spec.h; y += 1) {
-    const row: (string | undefined)[] = []
-    for (let x = 0; x < spec.w; x += 1) {
-      const dx = x + 0.5 - cx
-      const dy = y + 0.5 - cy
-      const d = Math.hypot(dx, dy)
-      if (d < spec.rIn || d > spec.rOut) {
-        row.push(undefined)
-        continue
-      }
-      const a = (((Math.atan2(dx, -dy) / (2 * Math.PI)) % 1) + 1) % 1
-      let acc = 0
-      let color: string = THEME.muted
-      for (const part of parts) {
-        acc += Math.max(0, part.share)
-        if (a < acc) {
-          color = part.color
-          break
-        }
-      }
-      row.push(color)
-    }
-    px.push(row)
-  }
-  return px
-}
-
-const EIGHTHS = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█']
+const EIGHTHS = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉']
 
 // A bar `width` cells long filled to `pct` in eighths of a cell, each cell colored by how
 // far along the fill it sits; the rest shaded.
@@ -168,10 +138,8 @@ export function rampBar(width: number, pct: number, colors: readonly string[]): 
   const part = eighths % 8
   const out: Cell[] = []
   for (let i = 0; i < width; i += 1) {
-    const c = pick(colors, p > 0 ? (i + 0.5) / (p * width) : 0)
-    if (i < full) out.push({ ch: '█', fg: c })
-    else if (i === full && part > 0) out.push({ ch: EIGHTHS[part] ?? '█', fg: c })
-    else out.push({ ch: '░', fg: THEME.muted })
+    const ch = i < full ? '█' : i === full && part > 0 ? EIGHTHS[part] : undefined
+    out.push(ch ? { ch, fg: pick(colors, (i + 0.5) / (p * width)) } : { ch: '░', fg: THEME.muted })
   }
   return out
 }
@@ -258,7 +226,8 @@ export function burnChart(hours: readonly number[], width: number, rows: number,
   const H = rows * 2
   const max = Math.max(0, ...hours)
   const per = width / 24
-  const px: Pixels = Array.from({ length: H }, () => Array.from({ length: width }, () => undefined as string | undefined))
+  const heat = Array.from({ length: H }, (_, k) => pick(BURN_RAMP, H > 1 ? k / (H - 1) : 0))
+  const px: Pixels = Array.from({ length: H }, () => Array<string | undefined>(width).fill(undefined))
   for (let x = 0; x < width; x += 1) {
     const h = Math.floor((x * 24) / width)
     const start = Math.ceil(h * per)
@@ -266,11 +235,9 @@ export function burnChart(hours: readonly number[], width: number, rows: number,
     if (end - start >= 3 && x === end - 1) continue
     const v = hours[h] ?? 0
     const tall = v > 0 && max > 0 ? Math.max(1, Math.round((v / max) * H)) : 0
-    for (let k = 0; k < H; k += 1) {
+    for (let k = 0; k < Math.min(H, Math.max(1, tall)); k += 1) {
       const row = px[H - 1 - k]
-      if (!row) continue
-      if (k < tall) row[x] = h === nowHour ? THEME.bright : pick(BURN_RAMP, H > 1 ? k / (H - 1) : 0)
-      else if (k === 0) row[x] = h === nowHour ? THEME.bright : THEME.muted
+      if (row) row[x] = h === nowHour ? THEME.bright : tall > 0 ? heat[k] : THEME.muted
     }
   }
   const axis: Cell[] = Array.from({ length: width }, () => ({ ch: '─', fg: THEME.muted }))
@@ -287,6 +254,7 @@ export function burnChart(hours: readonly number[], width: number, rows: number,
   return [...pixelsToCells(px), axis, labels]
 }
 
+// a braille cell's dots: its left column from the top down, then its right one
 const DOTS = [
   [0x01, 0x02, 0x04, 0x40],
   [0x08, 0x10, 0x20, 0x80],
@@ -298,34 +266,23 @@ const DOTS = [
 export function brailleLine(vals: readonly number[], width: number, top?: number): string {
   if (width <= 0) return ''
   const dw = width * 2
-  const dh = 4
   const n = vals.length
   const max = top ?? Math.max(0, ...vals)
-  const ys: number[] = []
+  const bits = Array<number>(width).fill(0)
+  let prev: number | undefined
   for (let x = 0; x < dw; x += 1) {
     const f = n > 1 && dw > 1 ? (x * (n - 1)) / (dw - 1) : 0
     const i = Math.min(Math.floor(f), Math.max(0, n - 2))
     const a = vals[i] ?? 0
     const b = vals[i + 1] ?? a
     const v = a + (b - a) * (f - i)
-    ys.push(Math.round((1 - (max > 0 ? Math.min(1, v / max) : 0)) * (dh - 1)))
+    const y = Math.round((1 - (max > 0 ? Math.min(1, v / max) : 0)) * 3)
+    prev ??= y
+    const c = Math.floor(x / 2)
+    for (let yy = Math.min(y, prev); yy <= Math.max(y, prev); yy += 1) bits[c] = (bits[c] ?? 0) | (DOTS[x % 2]?.[yy] ?? 0)
+    prev = y
   }
-  const dots = new Set<string>()
-  ys.forEach((y, x) => {
-    const prev = x > 0 ? (ys[x - 1] ?? y) : y
-    for (let yy = Math.min(y, prev); yy <= Math.max(y, prev); yy += 1) dots.add(`${x},${yy}`)
-  })
-  let out = ''
-  for (let c = 0; c < width; c += 1) {
-    let bits = 0
-    for (let dx = 0; dx < 2; dx += 1) {
-      for (let dy = 0; dy < dh; dy += 1) {
-        if (dots.has(`${c * 2 + dx},${dy}`)) bits |= DOTS[dx]?.[dy] ?? 0
-      }
-    }
-    out += String.fromCodePoint(0x2800 + bits)
-  }
-  return out
+  return String.fromCodePoint(...bits.map(b => 0x2800 + b))
 }
 
 // Cells to segments, neighbours of one style merged.
