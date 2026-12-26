@@ -488,7 +488,12 @@ async function recordChange(
 // A subagent's tool call: the agent listed when its spawn was not seen (asked of the engine
 // once), its tool and the time noted. Answers its type, for the event's label.
 async function noteSubagentCall($: Pick<EngineInterface, 'agent' | 'state'>, s: Session, id: string, tool: string, now: number): Promise<string> {
-  if (!s.unknown.has(id) && !s.agents.some(a => a.id === id)) {
+  const known = () => s.agents.some(a => a.id === id)
+  const note = () => quiet(() => changed($, s, 'agents', list => (list.some(a => a.id === id) ? noteTool(list, id, tool, now) : list)))
+  const noted = note()
+  // one memory does not hold may still be on the state: another copy of this module listed it
+  if (!known()) await noted
+  if (!s.unknown.has(id) && !known()) {
     const listed = await engineAgents($)
     const info = listed?.find(a => a.id === id)
     if (listed !== undefined && info === undefined) {
@@ -496,9 +501,11 @@ async function noteSubagentCall($: Pick<EngineInterface, 'agent' | 'state'>, s: 
       keepNewest(s.unknown, MAX_EARLY)
     }
     const found = info && { id, type: info.type ?? 'subagent', description: info.description ?? '', model: '', now }
-    if (found) change($, s, 'agents', list => (list.some(a => a.id === id) ? list : addAgent(list, found)))
+    if (found) {
+      change($, s, 'agents', list => (list.some(a => a.id === id) ? list : addAgent(list, found)))
+      void note()
+    }
   }
-  change($, s, 'agents', list => (list.some(a => a.id === id) ? noteTool(list, id, tool, now) : list))
   void quiet(() => update($, tick, t => ({ n: t.n + 1, now })))
   paceAt(s, now)
   return s.agents.find(a => a.id === id)?.type ?? 'subagent'
@@ -513,8 +520,14 @@ async function endSubagentTurn(
   answer: string,
   now: number,
 ): Promise<void> {
-  if (s.agents.some(a => a.id === id)) {
-    change($, s, 'agents', list => finishTurn(list, id, c, now))
+  let known = false
+  await quiet(() =>
+    changed($, s, 'agents', list => {
+      known = list.some(a => a.id === id)
+      return known ? finishTurn(list, id, c, now) : list
+    }),
+  )
+  if (known) {
     // the engine has most likely not ended it yet: running is left to the tick
     await reconcile($, s, now, true)
   } else {

@@ -1,7 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 
+import { register } from '../hooks/register'
 import { change, changed, createHeld, hydrate } from '../hooks/state'
-import type { JarvisEvent } from '../types'
+import type { JarvisAgent, JarvisEvent, JarvisTaskBoard } from '../types'
 
 // The state as the engine keeps it: a write with a version that no longer stands is not made.
 const host = () => {
@@ -80,4 +81,57 @@ test('a refused write rejects and leaves memory as the state is; a later one sti
   expect(held.events.map(e => e.desc)).toEqual(['1'])
   await changed($, held, 'events', adds('3'))
   expect(descs()).toEqual(['1', '3'])
+})
+
+test('a change with nothing to do in old memory is made on what another copy wrote', async () => {
+  const { $, kept, descs } = host()
+  const old = createHeld()
+  const next = createHeld()
+  await Promise.all([hydrate($, old), hydrate($, next)])
+  await changed($, old, 'events', adds('running'))
+  const finish = (list: JarvisEvent[]) => (list.some(e => e.desc === 'running') ? list.map(e => ({ ...e, desc: 'done' })) : list)
+  await changed($, next, 'events', finish)
+  expect(descs()).toEqual(['done'])
+  // with nothing to do there either, nothing is written
+  const version = kept.get('events')?.version
+  await changed($, next, 'events', finish)
+  expect(kept.get('events')?.version).toBe(version)
+})
+
+test('one write lands among many of another copy', async () => {
+  const { $, descs } = host()
+  const old = createHeld()
+  const next = createHeld()
+  await Promise.all([hydrate($, old), hydrate($, next)])
+  const many = Array.from({ length: 30 }, (_, i) => changed($, old, 'events', adds(`old ${i}`)))
+  await Promise.all([...many, changed($, next, 'events', adds('new'))])
+  expect(descs()).toHaveLength(31)
+})
+
+test('the hooks of a new copy act on the item and the subagent the old copy added after it had read', async () => {
+  const { $, kept } = host()
+  const engine = Object.assign($, {
+    clock: { now: async () => 1_000_000 },
+    agent: { list: async () => [] },
+    ui: { panes: async () => [] },
+  })
+  type Hook = (engine: unknown, e: unknown, next: () => Promise<unknown>) => Promise<{ deny?: string }>
+  const copy = () => {
+    const hooks = new Map<string, Hook>()
+    const on = (event: string, matcher: { tool?: string } | Hook, hook?: Hook) =>
+      typeof matcher === 'function' ? hooks.set(event, matcher) : hook && hooks.set(`${event} ${matcher.tool ?? ''}`, hook)
+    register(on as never, {} as never)
+    return (event: string, e: unknown, out: unknown = {}) => hooks.get(event)!(engine, e, async () => out)
+  }
+  const TASK = 'tool.call mcp__jarvis__task'
+  const old = copy()
+  const next = copy()
+  await old(TASK, { op: 'list' })
+  await next(TASK, { op: 'list' })
+  await old(TASK, { op: 'add', item: 'A' })
+  await old('agent.spawn', { subagentType: 'worker', description: 'd', prompt: 'p' }, { agentId: 'a1', model: 'claude-opus-5-5' })
+  expect((await next(TASK, { op: 'update', id: '1', status: 'completed' })).deny).toBeUndefined()
+  await next('turn.complete', { agentId: 'a1', answer: 'ok', durationMs: 5, reason: 'answer', turnId: 't' })
+  expect((kept.get('tasks')?.value as JarvisTaskBoard).items.map(i => i.status)).toEqual(['completed'])
+  expect((kept.get('agents')?.value as JarvisAgent[]).map(a => a.status)).toEqual(['done'])
 })

@@ -49,7 +49,7 @@ type Seen = { value: unknown; version: number }
 type Key = Exclude<keyof Held, 'loading' | 'seen' | 'writing'>
 const KEYS: readonly Key[] = ['agents', 'main', 'events', 'inflight', 'ui', 'eventTotal', 'tasks']
 // how often a change is made again on what another copy wrote meanwhile
-const TRIES = 8
+const TRIES = 100
 
 // What a drawing reads; the board apart, so only the 任務 page is drawn again when it changes. The
 // events come from memory while the total, written with each of them, says it holds the same ones.
@@ -128,18 +128,24 @@ function store($: State, key: Key, next: unknown, ifVersion: number): Promise<{ 
   }
 }
 
-// Changes a value, in memory before it returns; the same value back writes nothing. Resolves what
-// the state holds then; rejects when the change fails or the state refuses it. With no later write
-// under way memory holds what the state does.
+// Changes a value, in memory before it returns. The same value back writes nothing, once the state
+// is seen to hold no more than memory does. Resolves what the state holds then; rejects when the
+// change fails or the state refuses it. With no later write under way memory holds what the state
+// does.
 export async function changed<K extends Key>($: State, held: Held, key: K, f: (value: Held[K]) => Held[K]): Promise<Held[K]> {
   const before = held[key]
   const next = f(before)
-  if (next === before) return before
   held[key] = next
   const put = async () => {
     let seen = held.seen[key] ?? (await look($, held, key))
+    if (next === before) {
+      const known = seen
+      seen = await look($, held, key)
+      if (seen.version === known.version) seen = held.seen[key] = known
+    }
     for (let i = 0; i < TRIES; i++) {
       const value = seen.value === before ? next : f(seen.value as Held[K])
+      if (value === seen.value) return value
       const { isSet, version } = await store($, key, value, seen.version)
       if (isSet) {
         held.seen[key] = { value, version }
