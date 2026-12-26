@@ -398,20 +398,6 @@ const splitPress = (segs: readonly Seg[]): { lead: Seg[]; label: Seg[]; rest: Se
   return { lead: live.slice(0, i), label: live.slice(i, end), rest: live.slice(end) }
 }
 
-// The segments with each blank one drawn as part of a padded word before it: a node costs the
-// engine far more than its text.
-function spacedIn(segs: readonly Seg[]): Seg[] {
-  const out: Seg[] = []
-  for (const s of segs) {
-    if (s.t === '') continue
-    const last = out.at(-1)
-    if (last?.t.endsWith(' ') && s.t.trim() === '' && !last.bg && !last.inverse && !s.bg && !s.inverse) {
-      out[out.length - 1] = { ...last, t: last.t + s.t }
-    } else out.push(s)
-  }
-  return out
-}
-
 // Cuts a line to `width` cells; the segment that overruns ends in an ellipsis, unless
 // only its trailing padding was cut.
 function clip(segs: readonly Seg[], width: number): Seg[] {
@@ -516,7 +502,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   // Desktop: rules and padding side by side in one ink drawn as one picture of lines, so they
   // meet and take exactly their cells; padding alone stays an empty cell box
   const texts = (segs: readonly Seg[]): RenderElement[] => {
-    if (!svgOn) return spacedIn(segs).map(textNode)
+    if (!svgOn) return segs.filter(s => s.t !== '').map(textNode)
     // a spacer stays even with no cells: what follows it keeps to the line's end
     const live = segs.filter(s => s.t !== '' || s.fill)
     const out: RenderElement[] = []
@@ -550,7 +536,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   }
 
   // a Button holds only text: its segments drawn as glyphs whatever the surface
-  const plainTexts = (segs: readonly Seg[]) => (svgOn ? segs.filter(s => s.t !== '') : spacedIn(segs)).map(textNode)
+  const plainTexts = (segs: readonly Seg[]) => segs.filter(s => s.t !== '').map(textNode)
 
   // Desktop: a line with a spacer spans its cells, so the spacer has room to take up
   const spanOf = (segs: readonly Seg[]) => (svgOn && segs.some(s => s.fill) ? { width: segsWidth(segs) } : {})
