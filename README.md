@@ -198,6 +198,13 @@ The entry point is `hooks/register.tsx` (listed in `hooks/hooks.json`). Renderin
 
 Type checking (`npx -p typescript tsc --noEmit -p .`) needs Claude Code's mod type files in `.claude-plugin/types/`, which are not committed. The tests do not need them.
 
+`bench/run.sh` measures what a person waits for or what runs all the time: a session start with a two-month ledger, a drawing of each page, a tool call, a prompt, one minute of ticks. It uses synthetic data in a throwaway folder. Give it a git ref to measure that version with the same scenarios:
+
+```bash
+bench/run.sh            # the working tree
+bench/run.sh <git ref>  # that version
+```
+
 <details>
 <summary><b>Recording the README clips</b></summary>
 
