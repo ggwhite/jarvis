@@ -7,9 +7,10 @@ import type { Seg } from '../hooks/cockpit'
 import { setLocale } from '../hooks/i18n'
 import { BOOT_MS, IDLE_MS, THEME } from '../hooks/jarvis'
 import { LOAD_MS } from '../hooks/learn'
-import { type DispatchRow, type HealthRow, dayKey, encodeRows, ledgerFile, lessonsFile } from '../hooks/ledger'
+import { type DispatchRow, type HealthRow, encodeRows, ledgerFile, lessonsFile } from '../hooks/ledger'
+import { dayKey } from '../hooks/values'
 import { type Lesson, decodeEvents, encodeEvents } from '../hooks/lessons'
-import { lessonsLines } from '../hooks/lessonsView'
+import { actSeg, lessonRows } from '../hooks/lessonsView'
 import type { LessonsView } from '../hooks/lessonsView'
 import { HAIKU, all, drawOn, textOf } from './helpers'
 import type { Node } from './helpers'
@@ -22,6 +23,10 @@ const DAY = 86_400_000
 const NOW = new Date(2026, 9, 15, 12).getTime()
 const SESSION = 'sess-1'
 const KEY = 'tiny:Explore:haiku'
+
+// the tab's lines, each press after its line as its `[Label]`
+const lessonsLines = (v: LessonsView, cols: number): Seg[][] =>
+  lessonRows(v, cols).map(r => [...r.segs, ...r.acts.flatMap(a => [{ t: ' ' }, actSeg(a)])])
 
 const text = (line: readonly Seg[]): string => line.map(s => s.t).join('')
 const texts = (lines: readonly (readonly Seg[])[]): string[] => lines.map(text)

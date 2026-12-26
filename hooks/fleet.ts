@@ -1,11 +1,9 @@
 import type { FleetFile, FleetQuota, FleetSession, FleetStatus, FleetTail, QuotaWindow } from '../types'
 import { cellWidth, costAt, familyOf, fitCells, fmtK } from './jarvis'
+import { dayKey, finite, obj, str } from './values'
 
 // A Claude session as herdr lists it, before its transcript is read.
 export type FleetPane = Pick<FleetSession, 'paneId' | 'tabId' | 'sessionId' | 'title' | 'status' | 'cwd' | 'workspace' | 'contextPct'>
-
-const obj = (v: unknown): Record<string, unknown> | undefined =>
-  typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
 
 // the objects among an array's members; none when `v` is not one
 const objs = (v: unknown): Record<string, unknown>[] =>
@@ -19,8 +17,6 @@ const parseObj = (text: string): Record<string, unknown> | undefined => {
     return undefined
   }
 }
-
-const str = (v: unknown): string => (typeof v === 'string' ? v : '')
 
 // Claude Code keeps a session's transcript in a folder named for its cwd, every character
 // that is not a letter or digit a dash.
@@ -88,14 +84,6 @@ export function splitLines(text: string, dropFirst: boolean): { rows: Record<str
   const lines = whole.split('\n').slice(dropFirst ? 1 : 0, -1)
   // a broken line is skipped
   return { rows: lines.flatMap<Record<string, unknown>>(line => parseObj(line) ?? []), bytes: utf8Len(whole) }
-}
-
-const two = (n: number): string => String(n).padStart(2, '0')
-
-// The local calendar day, YYYY-MM-DD: today's use starts at local midnight.
-export function dayKey(ts: number): string {
-  const d = new Date(ts)
-  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`
 }
 
 // The local midnight that starts the day of `ts`.
@@ -237,18 +225,21 @@ export const DECOMMISSION_MS = 24 * 60 * 60 * 1000
 export const CONTEXT_WARN = 70
 export const CONTEXT_ALERT = 90
 
-const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+export const QUOTA_WINDOWS = [
+  { key: 'fiveHour', label: '5H' },
+  { key: 'sevenDay', label: '7D' },
+] as const
 
 // The usagebar cache the statusLine keeps; undefined when missing or not its shape.
 export function parseQuota(text: string | undefined): FleetQuota | undefined {
   const o = text === undefined ? undefined : parseObj(text)
-  const fetchedAt = num(o?.['fetchedAtMs'])
+  const fetchedAt = finite(o?.['fetchedAtMs'])
   if (!o || fetchedAt === undefined) return undefined
   const win = (v: unknown): QuotaWindow | undefined => {
     const w = obj(v)
-    const usedPct = num(w?.['usedPercentage'])
-    const resetsAt = num(w?.['resetsAt'])
-    const windowMin = num(w?.['windowMinutes'])
+    const usedPct = finite(w?.['usedPercentage'])
+    const resetsAt = finite(w?.['resetsAt'])
+    const windowMin = finite(w?.['windowMinutes'])
     if (usedPct === undefined || resetsAt === undefined || windowMin === undefined) return undefined
     return { usedPct, resetsAt: resetsAt * 1000, windowMin }
   }

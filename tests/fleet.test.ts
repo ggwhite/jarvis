@@ -14,7 +14,6 @@ import {
   addToday,
   beatsOf,
   contextPctOf,
-  dayKey,
   decommissionCount,
   emptyHours,
   fleetSections,
@@ -35,6 +34,7 @@ import {
   utf8Len,
   wrapCells,
 } from '../hooks/fleet'
+import { dayKey } from '../hooks/values'
 import { EMPTY_FLEET, FLEET_MS, LIMITS_PATH, MAX_READS, PANE_LIST, TAIL_BYTES, focusArgv, refreshFleet, withJump } from '../hooks/fleetSource'
 import type { FleetIo, RunOut } from '../hooks/fleetSource'
 import { CELL_PX_H, cellPx, rowPx, svgSafe } from '../hooks/svgArt'

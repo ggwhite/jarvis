@@ -1,6 +1,7 @@
 import { type FlagKind, sessionFlags } from './flags'
 import { type MsgKey, localized, t } from './i18n'
-import { type DispatchRow, dayKey, groupBy } from './ledger'
+import { type DispatchRow, groupBy } from './ledger'
+import { DAY_MS, dayKey } from './values'
 
 // Lessons: flag keys folded with the lesson event log into states, metrics and the texts Jarvis injects.
 
@@ -56,7 +57,6 @@ export const REOPEN_STRIKES = 3
 export const MEASURE_MIN = 8
 export const INJECT_MAX = 3
 
-const DAY_MS = 86_400_000
 const WINDOW_MS = LESSON_DAYS * DAY_MS
 const CANDIDATE_STRIKES = 2
 const EVIDENCE_MAX = 3
@@ -254,7 +254,7 @@ export function injectLines(lessons: readonly Lesson[], shown: ReadonlyMap<strin
 
 const evidenceText = (l: Lesson): string => l.evidence.map(e => `${dayKey(e.at)} ${e.project}: ${e.desc} (${e.detail})`).join('; ')
 
-const percent = (rate: number, n: number): string => `${Math.round(rate * 100)}% (n=${n})`
+export const percent = (rate: number, n: number): string => `${Math.round(rate * 100)}% (n=${n})`
 
 export function applyRequest(l: Lesson, file: string): string {
   return t('lesson.apply', {

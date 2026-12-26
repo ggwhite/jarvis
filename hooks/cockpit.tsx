@@ -12,7 +12,7 @@ import type {
   JarvisTaskBoard,
   QuotaWindow,
 } from '../types'
-import { fleetSections, fmtAgo, fmtBig, wrapCells } from './fleet'
+import { QUOTA_WINDOWS, fleetSections, fmtAgo, fmtBig, wrapCells } from './fleet'
 import { BIG_ROWS, BURN_RAMP, bigText, bigWidth, brailleLine, burnChart, cellsToSegs, rampBar, stackedBar } from './fleetChart'
 import type { Cell, StackPart } from './fleetChart'
 import { idlePerRow, planFleet } from './fleetLayout'
@@ -58,7 +58,7 @@ import { MAX_REMOTES } from './repoViews'
 import { CELL_PX_H, bigTextSvg, burnSvg, cellPx, meterSvg, rampBarSvg, reactorSvg, rowPx, ruleSvg, sparkSvg, stackedBarSvg, suitSvg, svgSafe } from './svgArt'
 import type { BranchList, BranchRow, RepoView, StashInfo, WorktreeRow } from './repoViews'
 import { graphWidth } from './commitGraph'
-import { hourlyOf, idleHourMax, idleSummary, reactorRows, sectionHeader, smallCard, suitLine, wideCard, windowFoot } from './fleetCards'
+import { hourlyOf, idleHourMax, idleSummary, reactorRows, sectionHeader, segsWidth, smallCard, sp, suitLine, wideCard, windowFoot } from './fleetCards'
 import type { CardLines, ReactorRow } from './fleetCards'
 import { localized, t as tr } from './i18n'
 import {
@@ -358,10 +358,6 @@ localized(() => {
 // The burn chart's width at each breakpoint but wide (which takes the pane less 4).
 const BURN_MID_W = 48
 const BURN_NARROW_W = 24
-const QUOTA_WINDOWS = [
-  { key: 'fiveHour', label: '5H' },
-  { key: 'sevenDay', label: '7D' },
-] as const
 
 const FLEET_STATUS_TEXT: Record<FleetStatus, { t: string; color: string }> = {
   blocked: { t: 'AWAITING ORDERS', color: THEME.error },
@@ -372,10 +368,6 @@ const FLEET_STATUS_TEXT: Record<FleetStatus, { t: string; color: string }> = {
 const BLANK: Seg[] = [{ t: ' ' }]
 
 const typeLabel = (type: string): string => (type === WORKFLOW_TYPE ? 'workflow' : type)
-
-const sp = (n: number): Seg => ({ t: ' '.repeat(Math.max(0, n)) })
-
-const segsWidth = (segs: readonly Seg[]): number => segs.reduce((n, s) => n + cellWidth(s.t), 0)
 
 // rules and padding only: may be clipped to their cells on Desktop
 const isRule = (t: string): boolean => /^[\u2500-\u257f ]+$/.test(t)
@@ -659,7 +651,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
           borderColor={spec.color}
           {...(svgOn ? { overflow: 'hidden' as const } : {})}
         >
-          {spec.lines.map((l, i) => (!Array.isArray(l) ? l.node : seen(i + 1) ? lineNode(clip(l, inner)) : lineNode([wordsOf(l)])))}
+          {spec.lines.map((l, i) => (!Array.isArray(l) ? l.node : seen(i + 1) ? lineNode(clip(l, inner)) : <Text wrap="truncate">{wordsOf(l).t}</Text>))}
         </Box>
       ),
     }
@@ -2682,7 +2674,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   } else if (page === 'lessons') {
     blocks.push(lessonsBlock(left()))
   } else {
-    const hint = view.summary.groups.length === 0
+    const hint = view.models.length === 0
     // every role drawn however few the rows, but on Desktop
     const shape = { cols, room: grow ? Infinity : left() - (hint ? 1 : 0), roles: statsRoles.length, models: view.models.length }
     const full = planStats(shape)

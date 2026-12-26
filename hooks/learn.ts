@@ -3,6 +3,7 @@ import type { ChangesIo } from './changes'
 import { FLAG_RULES, isCorrection, parseVerdict, sessionFlags } from './flags'
 import { t } from './i18n'
 import {
+  DAY_NAME,
   DESC_LEN,
   type DispatchRow,
   type HealthRow,
@@ -29,9 +30,11 @@ import {
   injectLines,
   memoryArgv,
   memoryIdOf,
+  percent,
   revertRequest,
   suggestedFile,
 } from './lessons'
+import { DAY_MS, finite, num, str } from './values'
 
 // The session recorder: this session's dispatch rows and lesson events in memory, written only to
 // files named with this session's id; every other session's files are read, never written.
@@ -85,15 +88,10 @@ export type Learn = {
 export const FLUSH_MS = 2000
 export const LOAD_MS = 60_000
 
-const DAY_MS = 86_400_000
-const DAY_NAME = /^\d{4}-\d{2}-\d{2}$/
 const BACKFILL_FILE = 'backfill.jsonl'
 const META = /^agent-(.+)\.meta\.json$/
 const REASONS: readonly string[] = ['answer', 'aborted', 'refusal', 'error']
 
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
-const str = (v: unknown): string => (typeof v === 'string' ? v : '')
-const finite = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 
 /** A decoded row with every field the flag and lesson logic reads; a hand-edited row may lack them. */
 function normal(r: DispatchRow): DispatchRow {
@@ -133,8 +131,6 @@ function guard<T>(f: () => T[]): T[] {
     return []
   }
 }
-
-const percent = (rate: number, n: number): string => `${Math.round(rate * 100)}% (n=${n})`
 
 const basename = (path: string): string => path.split('/').filter(Boolean).pop() ?? ''
 

@@ -34,7 +34,7 @@ const B = THEME.bright
 const E = THEME.error
 const M = THEME.muted
 
-const sp = (n: number): ChartSeg => ({ t: ' '.repeat(Math.max(0, n)) })
+export const sp = (n: number): ChartSeg => ({ t: ' '.repeat(Math.max(0, n)) })
 
 export const segsWidth = (segs: readonly ChartSeg[]): number => segs.reduce((n, s) => n + cellWidth(s.t), 0)
 

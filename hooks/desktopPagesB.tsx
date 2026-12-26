@@ -3,7 +3,7 @@ import type { RenderElement } from 'claude-code'
 import { DESC_MIN, fitColumns, oneLine } from './desktopKit'
 import type { Kit } from './desktopKit'
 import { DT, GLASS } from './desktopTheme'
-import { CONTEXT_ALERT, CONTEXT_WARN, DECOMMISSION_MS, beatsOf, fleetSections, fleetTotals, fmtAgo, fmtBig, wrapCells } from './fleet'
+import { CONTEXT_ALERT, CONTEXT_WARN, DECOMMISSION_MS, QUOTA_WINDOWS, beatsOf, fleetSections, fleetTotals, fmtAgo, fmtBig, wrapCells } from './fleet'
 import { hourlyOf, idleHourMax, windowFoot } from './fleetCards'
 import { RING_BIG, RING_SMALL } from './fleetChart'
 import { t as tr } from './i18n'
@@ -11,7 +11,7 @@ import { CHANGE_ICON, COMMIT_ICON, TAB_ICON, forDesktop } from './icons'
 import { MAIN_ACTOR, cellWidth, fmtUsd, shortModel } from './jarvis'
 import { MAX_DIFF_ROWS, MAX_LISTED } from './changesView'
 import type { ChangeEntry, ChangeGroup } from './changesView'
-import { isFailed } from './gitDiff'
+import { isFailed, numbered } from './gitDiff'
 import type { DiffRow, Failed, NumstatRow } from './gitDiff'
 import { commitRows, relTime } from './commitsView'
 import type { CommitsCtx, RefLabel, RepoPage } from './commitsView'
@@ -29,11 +29,6 @@ export const B_PAGES: readonly JarvisPage[] = ['fleet', 'fleetDetail', 'changes'
 
 // the tab a page lights: the session page the fleet's, the diff and tree pages the changes'
 export const tabOfB = (page: JarvisPage): JarvisPage | undefined => (!B_PAGES.includes(page) ? undefined : page.startsWith('fleet') ? 'fleet' : 'changes')
-
-const QUOTA_WINDOWS = [
-  { key: 'fiveHour', label: '5H' },
-  { key: 'sevenDay', label: '7D' },
-] as const
 
 const FLEET_STATUS: Record<FleetStatus, { icon: string; label: string; color: string; accent?: string }> = {
   blocked: { icon: '!', label: 'AWAITING ORDERS', color: DT.fail, accent: DT.fail },
@@ -53,9 +48,6 @@ const BRANCH_LOOK: Record<BranchRow['kind'], { icon: string; color: string; name
   local: { icon: COMMIT_ICON.node, color: DT.ok, name: DT.text },
   remote: { icon: forDesktop(COMMIT_ICON.remote), color: DT.orange, name: DT.orange },
 }
-
-type NumberedRow = Extract<DiffRow, { kind: 'add' | 'del' | 'ctx' }>
-const numbered = (r: DiffRow): r is NumberedRow => r.kind !== 'hunk' && r.kind !== 'note'
 
 const DIFF_LOOK = {
   add: { sign: '+', color: DT.ok },

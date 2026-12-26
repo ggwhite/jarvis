@@ -1,7 +1,7 @@
 import type { JarvisChange } from '../types'
 import { relPath, repoName } from './changes'
 import type { ChangeMode } from './changes'
-import { isFailed } from './gitDiff'
+import { isFailed, numbered } from './gitDiff'
 import type { DiffRow, Failed, FileStat, Unpushed } from './gitDiff'
 import { t } from './i18n'
 import { THEME, fitCells, padCells } from './jarvis'
@@ -129,9 +129,6 @@ export function unpushedGroups(
 }
 
 const digits = (n: number) => String(Math.max(1, n)).length
-
-type NumberedRow = Extract<DiffRow, { kind: 'add' | 'del' | 'ctx' }>
-const numbered = (r: DiffRow): r is NumberedRow => r.kind !== 'hunk' && r.kind !== 'note'
 
 // a diff line as drawn: no CR a CRLF file leaves, tabs as spaces so its width is known
 const shownText = (text: string) => text.replace(/\r$/, '').replace(/\t/g, '    ')

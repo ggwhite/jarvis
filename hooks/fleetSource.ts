@@ -1,5 +1,6 @@
 import type { FleetCursor, FleetFile, FleetJumpError, FleetSession, FleetTail, FleetView } from '../types'
-import { EMPTY_TAIL, addToday, dayKey, dayStart, emptyHours, freshFile, onDay, parsePanes, parseQuota, resumeFrom, splitLines, tailOf, transcriptPath } from './fleet'
+import { EMPTY_TAIL, addToday, dayStart, emptyHours, freshFile, onDay, parsePanes, parseQuota, resumeFrom, splitLines, tailOf, transcriptPath } from './fleet'
+import { dayKey } from './values'
 
 // How often the fleet page asks herdr and the transcripts, while it is in view.
 export const FLEET_MS = 5000

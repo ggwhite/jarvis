@@ -1,19 +1,14 @@
 import { DESC_LEN, type DispatchRow, rowFamily } from './ledger'
+import { DAY_MS, num, obj, str } from './values'
 
 // Backfill: rebuild ledger rows from past subagent transcripts (`agent-<id>.meta.json` + `agent-<id>.jsonl`).
 
 export const BACKFILL_DAYS = 14
 
-const DAY_MS = 86_400_000
-
 export function backfillPlan(home: string, now: number): { projectsDir: string; sinceMs: number } {
   return { projectsDir: `${home}/.claude/projects`, sinceMs: now - BACKFILL_DAYS * DAY_MS }
 }
 
-const obj = (v: unknown): Record<string, unknown> | undefined =>
-  typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
-const str = (v: unknown): string => (typeof v === 'string' ? v : '')
 
 function parseLines(jsonl: string): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = []

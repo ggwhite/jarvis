@@ -4,7 +4,6 @@ import {
   type DispatchRow,
   HEALTH_DAYS,
   RETAIN_DAYS,
-  dayKey,
   decodeRows,
   dedupe,
   dispatchHealth,
@@ -16,6 +15,7 @@ import {
   rowFamily,
   rowsByDay,
 } from '../hooks/ledger'
+import { dayKey } from '../hooks/values'
 
 const row = (over: Partial<DispatchRow> = {}): DispatchRow => ({
   v: 1,

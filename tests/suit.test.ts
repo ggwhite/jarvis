@@ -6,7 +6,6 @@ import { mix, pixelsToCells } from '../hooks/fleetChart'
 import {
   CHARGE_MS,
   HOVER_MS,
-  READOUT_MAX_W,
   READOUT_SIDE_MIN_W,
   REPULSOR_MS,
   SCAN_SIDE_MIN_COLS,
@@ -384,7 +383,6 @@ describe('readout meter', () => {
     expect(readoutMeterW(power, 15)).toBe(1)
     expect(readoutMeterW(power, 14)).toBe(0)
     expect(readoutMeterW({ label: 'CREW', value: '$1.00', tone: 'primary' }, 40)).toBe(0)
-    expect(READOUT_MAX_W).toBe(19)
   })
 })
 

@@ -12,7 +12,6 @@ import {
   addEvent,
   agentSections,
   buildCockpit,
-  barLen,
   cellWidth,
   describeCall,
   dispatchStats,
@@ -40,7 +39,6 @@ import {
   staleOf,
   tokenTotal,
   summarize,
-  summaryLine,
   familyOf,
   ANIM_MS,
   BREAK_MS,
@@ -87,7 +85,6 @@ import { jarvisOpenText, register } from '../hooks/register'
 import { BIG_ROWS, BURN_RAMP, GAUGE_RAMP, mix } from '../hooks/fleetChart'
 import {
   CREW_SHOW_MS,
-  READOUT_MAX_W,
   SCAN_SIDE_MIN_COLS,
   SUIT_BLOCK_ROWS,
   SUIT_CANVAS_COLS,
@@ -173,8 +170,8 @@ describe('pure logic', () => {
     // (40.8 - 12.42) / 40.8 = 69.558...%
     near(sum.savedPct, 69.5588, 3)
     // the unknown model is listed but never priced
-    expect(sum.groups.map(g => g.label)).toContain('其他')
-    expect(sum.groups.find(g => g.label === 'Haiku')?.count).toBe(1)
+    expect(modelShares(list).map(g => g.label)).toContain('其他')
+    expect(modelShares(list).find(g => g.label === 'Haiku')?.count).toBe(1)
   })
 
   test('only generation 5 models are priced; Haiku 4.5 is other', () => {
@@ -188,10 +185,11 @@ describe('pure logic', () => {
     expect(familyOf('claude-opus-4-20250514')).toBeUndefined()
     expect(familyOf('claude-3-5-sonnet-20241022')).toBeUndefined()
 
-    const sum = summarize([agent({ model: 'claude-haiku-4-5-20251001', input: 1_000_000 })])
+    const old = [agent({ model: 'claude-haiku-4-5-20251001', input: 1_000_000 })]
+    const sum = summarize(old)
     expect(sum.cost).toBe(0)
     expect(sum.savedPct).toBeUndefined()
-    expect(sum.groups.map(g => g.label)).toEqual(['其他'])
+    expect(modelShares(old).map(g => g.label)).toEqual(['其他'])
     // the label still shows the real version
     expect(shortModel('claude-haiku-4-5-20251001')).toBe('Haiku 4.5')
   })
@@ -209,30 +207,32 @@ describe('pure logic', () => {
     near(costAt(t, 'opus'), 30.6, 9)
   })
 
-  test('one-line summary format', () => {
+  test('the cost, what all-Opus would have cost and the percent saved, per mix of models', () => {
     const m = (id: string, n: number, extra: Partial<JarvisAgent> = {}) =>
       Array.from({ length: n }, (_, i) => agent({ id: `${id}${i}`, model: id, ...extra }))
-    // haiku 1M in = 0.1 each; x5 = 0.5; opus 4 each x5 = 20; sonnet 1M in = 2 vs opus 4
-    const single = summarize(m(HAIKU, 1, { input: 1_000_000 }))
-    expect(summaryLine(single)).toBe('Haiku×1 · ≈$0.10 vs Opus $4.00（省98%）')
+    const said = (list: JarvisAgent[]) => {
+      const sum = summarize(list)
+      return [fmtUsd(sum.cost), fmtUsd(sum.opusCost), Math.round(sum.savedPct ?? NaN)]
+    }
+    // haiku 1M in = 0.1 each; opus 4 each; sonnet 1M in = 2 vs opus 4
+    expect(said(m(HAIKU, 1, { input: 1_000_000 }))).toEqual(['$0.10', '$4.00', 98])
 
-    // sorted by count; unknown goes to 其他
-    const multi = summarize([
+    // the unknown model is counted, never priced
+    const multi = [
       ...m(HAIKU, 2, { input: 1_000_000 }),
       ...m(SONNET, 1, { input: 1_000_000 }),
       ...m('claude-opus-5-5', 3, { input: 1_000_000 }),
       ...m('mystery', 1),
-    ])
+    ]
     // cost 0.2 + 2 + 12 = 14.2; opus 24; saved 40.83% -> 41
-    expect(summaryLine(multi)).toBe('Opus×3 Haiku×2 Sonnet×1 其他×1 · ≈$14.20 vs Opus $24.00（省41%）')
+    expect(said(multi)).toEqual(['$14.20', '$24.00', 41])
+    expect(modelShares(multi).map(g => `${g.label}×${g.count}`)).toEqual(['Opus×3', 'Sonnet×1', 'Haiku×2', '其他×1'])
 
     // dearer than all-Opus
-    const dear = summarize(m('claude-fable-5-1', 1, { input: 1_000_000 }))
-    expect(summaryLine(dear)).toBe('Fable×1 · ≈$10.00 vs Opus $4.00（多花150%）')
+    expect(said(m('claude-fable-5-1', 1, { input: 1_000_000 }))).toEqual(['$10.00', '$4.00', -150])
 
     // under a cent: 3 decimals
-    const tiny = summarize(m(HAIKU, 1, { input: 10_000 }))
-    expect(summaryLine(tiny)).toBe('Haiku×1 · ≈$0.001 vs Opus $0.04（省98%）')
+    expect(said(m(HAIKU, 1, { input: 10_000 }))).toEqual(['$0.001', '$0.04', 98])
   })
 
   test('a subagent tool call shows the tool, and resumes a finished one', () => {
@@ -1669,13 +1669,6 @@ describe('cockpit layout helpers', () => {
     expect(padCells('ab', 6, 'right')).toBe('    ab')
     expect(padCells('ab', 6, 'center')).toBe('  ab  ')
     expect(cellWidth(padCells('描述很長很長很長', 9))).toBe(9)
-  })
-
-  test('bar length scales, never 0 for a nonzero value, never over the width', () => {
-    expect(barLen(19, 19, 24)).toBe(24)
-    expect(barLen(1, 19, 24)).toBe(1)
-    expect(barLen(0, 19, 24)).toBe(0)
-    expect(barLen(50, 19, 24)).toBe(24)
   })
 
   test('durations and clock', () => {
@@ -4372,7 +4365,7 @@ describe('standby suit', () => {
   }
 
   // from here each side holds the widest readout whole: full labels, five-cell meters
-  const FULL_SIDE_COLS = SUIT_CANVAS_COLS + 4 + 2 * READOUT_MAX_W
+  const FULL_SIDE_COLS = SUIT_CANVAS_COLS + 4 + 2 * cellWidth('POWER 5H ▰▰▰▰▰ 100%')
   for (const cols of [FULL_SIDE_COLS, 80, 100]) {
     test(`wide enough (${cols}): readouts either side of the suit, corners round it`, async ($, on) => {
       const clock = engine(on, 'agent-1')

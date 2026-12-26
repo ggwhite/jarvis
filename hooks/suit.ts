@@ -84,8 +84,6 @@ export function suitCells(): Cell[][] {
 
 // A power readout's meter, in cells.
 export const POWER_METER_W = 5
-// The widest readout: `POWER 5H ▰▰▰▰▰ 100%`.
-export const READOUT_MAX_W = cellWidth('POWER 5H') + 1 + POWER_METER_W + 1 + cellWidth('100%')
 // The narrowest side the readouts stand in beside the suit.
 export const READOUT_SIDE_MIN_W = 12
 // From this many columns the readouts stand either side of the suit's sights, each in the

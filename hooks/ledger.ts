@@ -1,4 +1,5 @@
 import { type Family, nameFamilyOf } from './jarvis'
+import { DAY_MS, dayKey } from './values'
 
 // Dispatch ledger: one row per subagent dispatch, stored as JSON lines per day and session.
 
@@ -36,19 +37,10 @@ export const DESC_LEN = 120
 export const RETAIN_DAYS = 60
 export const HEALTH_DAYS = 14
 
-const DAY_MS = 86_400_000
-const DAY_NAME = /^\d{4}-\d{2}-\d{2}$/
+export const DAY_NAME = /^\d{4}-\d{2}-\d{2}$/
 
 export function rowFamily(model: string): RowFamily {
   return nameFamilyOf(model) ?? 'other'
-}
-
-const pad = (n: number): string => String(n).padStart(2, '0')
-
-/** Local calendar day, `YYYY-MM-DD`. */
-export function dayKey(ms: number): string {
-  const d = new Date(ms)
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
 export const ledgerDir = (home: string): string => `${home}/.claude/jarvis/ledger`

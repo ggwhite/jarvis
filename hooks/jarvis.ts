@@ -1,5 +1,6 @@
 import type { JarvisAgent, JarvisEvent, JarvisInflight, JarvisMain } from '../types'
 import { localized, t } from './i18n'
+import { str, twoDigits } from './values'
 
 export const MAX_AGENTS = 50
 export const CHAIN_WARN = 4
@@ -187,38 +188,24 @@ export function costOf(model: string, u: NonNullable<Completion['usage']>): numb
   return family && costAt(tokens, family)
 }
 
-export type Group = { label: string; family?: Family; count: number }
-
 export type Summary = {
-  groups: Group[]
   cost: number
   opusCost: number
   savedPct: number | undefined
 }
 
 export function summarize(agents: readonly JarvisAgent[]): Summary {
-  const byKey = new Map<string, Group>()
   let cost = 0
   let opusCost = 0
   for (const a of agents) {
     const family = familyOf(a.model)
-    const key = family ?? 'other'
-    const group = byKey.get(key) ?? {
-      label: family ? FAMILY_NAME[family] : t('common.other'),
-      ...(family ? { family } : {}),
-      count: 0,
-    }
-    group.count += 1
-    byKey.set(key, group)
-    if (family) {
-      cost += costAt(tokensOf(a), family)
-      opusCost += costAt(tokensOf(a), 'opus')
-    }
+    if (!family) continue
+    cost += costAt(tokensOf(a), family)
+    opusCost += costAt(tokensOf(a), 'opus')
   }
-  const groups = [...byKey.values()].sort((x, y) => y.count - x.count)
   // rounded to 1e-6 so float noise (97.4999…) does not flip the displayed percent
   const savedPct = opusCost > 0 ? Math.round(((opusCost - cost) / opusCost) * 1e8) / 1e6 : undefined
-  return { groups, cost, opusCost, savedPct }
+  return { cost, opusCost, savedPct }
 }
 
 export function fmtK(n: number): string {
@@ -443,15 +430,6 @@ export function finishedOf(list: readonly JarvisAgent[]): JarvisAgent[] {
     .map(x => x.a)
 }
 
-// The one-line summary: models by use count, estimated cost against all-Opus.
-export function summaryLine(sum: Summary): string {
-  const models = sum.groups.map(g => `${g.label}×${g.count}`).join(' ')
-  if (sum.savedPct === undefined) return `${models} · ${t('common.unpriced')}`
-  const pct = Math.round(sum.savedPct)
-  const tail = pct >= 0 ? t('cost.saved', { pct }) : t('cost.over', { pct: -pct })
-  return t('cost.summary', { models, cost: fmtUsd(sum.cost), opus: fmtUsd(sum.opusCost), tail })
-}
-
 export type Health = 'ok' | 'loop' | 'stuck'
 
 // The type the engine gives a workflow script's agents.
@@ -473,8 +451,6 @@ localized(() => {
     other: t('common.other'),
   }
 })
-
-const str = (v: unknown): string => (typeof v === 'string' ? v : '')
 
 function truncate(text: string, max: number): string {
   const flat = text.replace(/\s+/g, ' ').trim()
@@ -1063,24 +1039,16 @@ export function padCells(text: string, width: number, align: 'left' | 'right' | 
   return fit + ' '.repeat(gap)
 }
 
-// Bar length in cells: `value` against `scale`, at most `width`, at least 1 when value > 0.
-export function barLen(value: number, scale: number, width: number): number {
-  if (value <= 0 || scale <= 0 || width <= 0) return 0
-  return Math.min(width, Math.max(1, Math.round((value / scale) * width)))
-}
-
-const two = (n: number): string => String(n).padStart(2, '0')
-
 // Local date, MM/DD.
 export function fmtDate(ts: number): string {
   const d = new Date(ts)
-  return `${two(d.getMonth() + 1)}/${two(d.getDate())}`
+  return `${twoDigits(d.getMonth() + 1)}/${twoDigits(d.getDate())}`
 }
 
 // Local wall-clock time, HH:MM:SS.
 export function fmtClock(ts: number): string {
   const d = new Date(ts)
-  return `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`
+  return `${twoDigits(d.getHours())}:${twoDigits(d.getMinutes())}:${twoDigits(d.getSeconds())}`
 }
 
 // A tool call's duration: 150ms, 2.9s, 20.9s, 1m05s.

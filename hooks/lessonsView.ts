@@ -1,4 +1,5 @@
 import type { Seg } from './cockpit'
+import { sp } from './fleetCards'
 import { t } from './i18n'
 import { THEME, cellWidth, fitCells, fmtDate, fmtK, fmtMs, padCells } from './jarvis'
 import type { HealthRow } from './ledger'
@@ -40,7 +41,6 @@ const VERDICT_COLOR: Record<Measure['verdict'], string> = {
   'too-early': THEME.frame,
 }
 
-const sp = (n: number): Seg => ({ t: ' '.repeat(Math.max(0, n)) })
 const pct = (rate: number): string => `${Math.round(rate * 100)}%`
 
 // `segs` cut to `width` cells, the one that overruns ending in an ellipsis
@@ -161,9 +161,4 @@ export function lessonRows(v: LessonsView, cols: number): LessonRow[] {
 
   // each line fits its card with its presses after it
   return out.map(r => ({ segs: fit(r.segs, Math.max(0, inner - actsWidth(r.acts))), acts: r.acts }))
-}
-
-/** The tab's lines as plain segments, each press its `[Label]`. */
-export function lessonsLines(v: LessonsView, cols: number): Seg[][] {
-  return lessonRows(v, cols).map(r => [...r.segs, ...r.acts.flatMap(a => [sp(1), actSeg(a)])])
 }

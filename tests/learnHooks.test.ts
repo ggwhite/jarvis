@@ -3,7 +3,8 @@ import type { Engine } from 'claude-code/testing'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
 import { setLocale } from '../hooks/i18n'
-import { type DispatchRow, dayKey, decodeRows, encodeRows, ledgerFile } from '../hooks/ledger'
+import { type DispatchRow, decodeRows, encodeRows, ledgerFile } from '../hooks/ledger'
+import { dayKey } from '../hooks/values'
 import { TASK_TOOL } from '../hooks/tasks'
 import { HAIKU, complete, spawnInput } from './helpers'
 

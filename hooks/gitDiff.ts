@@ -8,9 +8,12 @@ export const MAX_UNTRACKED = 50
 
 export type NumstatRow = { path: string; add: number; del: number; binary: boolean }
 
+type NumberedRow = { kind: 'add' | 'del' | 'ctx'; old?: number; new?: number; text: string }
 export type DiffRow =
   | { kind: 'hunk' | 'note'; text: string }
-  | { kind: 'add' | 'del' | 'ctx'; old?: number; new?: number; text: string }
+  | NumberedRow
+
+export const numbered = (r: DiffRow): r is NumberedRow => r.kind !== 'hunk' && r.kind !== 'note'
 
 export type FileStat = { add: number; del: number; binary: boolean; deleted: boolean; vsHead: boolean }
 
