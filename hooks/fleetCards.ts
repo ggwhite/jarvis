@@ -12,7 +12,7 @@ import {
   quotaStale,
 } from './fleet'
 import { RING_BIG, RING_SMALL, brailleLine, cellsToSegs, gaugeBar, gaugeCells } from './fleetChart'
-import type { ChartSeg } from './fleetChart'
+import type { ChartSeg, Overlay } from './fleetChart'
 import { gaugeBarSvg, meterSvg, ringSvg, sparkSvg } from './svgArt'
 import { t as tr } from './i18n'
 import { THEME, cellWidth, fitCells, fmtClock, fmtDate, fmtUsd, padCells, shortModel } from './jarvis'
@@ -45,14 +45,10 @@ export function hourlyOf(v: { hourly?: readonly number[] }): number[] {
 
 // ── TITLE ───── right ──, `w` cells.
 export function sectionHeader(title: string, w: number, right?: string): ChartSeg[] {
-  const tail = right === undefined ? '──' : ` ${right} ──`
-  const fill = Math.max(0, w - cellWidth(`── ${title} `) - cellWidth(tail))
-  return [
-    { t: '── ', color: F },
-    { t: title, color: P, bold: true },
-    { t: ` ${'─'.repeat(fill)}`, color: F },
-    ...(right === undefined ? [{ t: '──', color: F }] : [{ t: ' ', color: F }, { t: right, color: B, bold: true }, { t: ' ──', color: F }]),
-  ]
+  const tail: ChartSeg[] =
+    right === undefined ? [{ t: '──', color: F }] : [{ t: ' ', color: F }, { t: right, color: B, bold: true }, { t: ' ──', color: F }]
+  const fill = Math.max(0, w - cellWidth(`── ${title} `) - segsWidth(tail))
+  return [{ t: '── ', color: F }, { t: title, color: P, bold: true }, { t: ` ${'─'.repeat(fill)}`, color: F }, ...tail]
 }
 
 export type Foot = { t: string; color: string; depleted: boolean }
@@ -68,22 +64,31 @@ export function windowFoot(w: QuotaWindow, q: FleetQuota, now: number, long: boo
   const reset = `RESET ${resetText(w.resetsAt, now)}`
   if (quotaStale(q, now)) return { t: `STALE · ${reset}`, color: F, depleted: false }
   const f = forecast(w, q.fetchedAt)
-  if (f?.beforeReset) {
-    if (w.usedPct >= 100) return { t: 'DEPLETED', color: E, depleted: true }
-    return { t: `${long ? 'DEPLETED IN ~' : 'DEPLETED ~'}${fmtAgo(Math.max(0, f.depleteAt - now))}`, color: E, depleted: true }
-  }
-  return { t: reset, color: F, depleted: false }
+  if (!f?.beforeReset) return { t: reset, color: F, depleted: false }
+  if (w.usedPct >= 100) return { t: 'DEPLETED', color: E, depleted: true }
+  return { t: `${long ? 'DEPLETED IN ~' : 'DEPLETED ~'}${fmtAgo(Math.max(0, f.depleteAt - now))}`, color: E, depleted: true }
 }
 
 export type GaugeIn = { label: string; used: number; foot: Foot }
 
 const pctText = (used: number): string => `${Math.round(used)}%`
 
+// what a gauge says: in the big ring's middle, its foot under it
+const ringWords = (g: GaugeIn): Overlay[] => [
+  { row: 2, text: g.label, color: F, bold: true },
+  { row: 3, text: pctText(g.used), color: B, bold: true },
+]
+
+// and beside the small ring, in the cells a half `hw` wide leaves it: the label and percent,
+// then the foot
+const sideW = (hw: number): number => Math.max(0, hw - 1 - RING_SMALL.w - 2)
+const sideWords = (g: GaugeIn, hw: number): ChartSeg[][] => [
+  [sp(2), { t: g.label, color: F, bold: true }, sp(2), { t: pctText(g.used), color: B, bold: true }],
+  [sp(2), { t: fitCells(g.foot.t, sideW(hw)), color: g.foot.color, bold: true }],
+]
+
 const bigBlock = (g: GaugeIn, hw: number): ChartSeg[][] => {
-  const cells = gaugeCells(RING_BIG, g.used / 100, g.foot.depleted, [
-    { row: 2, text: g.label, color: F, bold: true },
-    { row: 3, text: pctText(g.used), color: B, bold: true },
-  ])
+  const cells = gaugeCells(RING_BIG, g.used / 100, g.foot.depleted, ringWords(g))
   const left = Math.max(0, Math.floor((hw - RING_BIG.w) / 2))
   const rows = cells.map(r => [sp(left), ...cellsToSegs(r), sp(hw - RING_BIG.w - left)])
   const foot = fitCells(g.foot.t, hw)
@@ -91,19 +96,11 @@ const bigBlock = (g: GaugeIn, hw: number): ChartSeg[][] => {
   return [...rows, [sp(fl), { t: foot, color: g.foot.color, bold: true }, sp(hw - cellWidth(foot) - fl)]]
 }
 
-const smallBlock = (g: GaugeIn, hw: number): ChartSeg[][] => {
-  const cells = gaugeCells(RING_SMALL, g.used / 100, g.foot.depleted, [])
-  const tw = Math.max(0, hw - 1 - RING_SMALL.w - 2)
-  const texts: ChartSeg[][] = [
-    [{ t: g.label, color: F, bold: true }, sp(2), { t: pctText(g.used), color: B, bold: true }],
-    [{ t: fitCells(g.foot.t, tw), color: g.foot.color, bold: true }],
-    [],
-  ]
-  return cells.map((r, i) => {
-    const t = texts[i] ?? []
-    return [sp(1), ...cellsToSegs(r), sp(2), ...t, sp(tw - segsWidth(t))]
+const smallBlock = (g: GaugeIn, hw: number): ChartSeg[][] =>
+  gaugeCells(RING_SMALL, g.used / 100, g.foot.depleted, []).map((r, i) => {
+    const words = sideWords(g, hw)[i] ?? [sp(2)]
+    return [sp(1), ...cellsToSegs(r), ...words, sp(sideW(hw) + 2 - segsWidth(words))]
   })
-}
 
 const BAR_FIXED = 12
 
@@ -151,33 +148,22 @@ const bigHalf = (g: GaugeIn, hw: number): ReactorHalf => ({
     RING_BIG,
     g.used / 100,
     g.foot.depleted,
-    [
-      { row: 2, text: g.label, color: F, bold: true },
-      { row: 3, text: pctText(g.used), color: B, bold: true },
-      { row: 7, text: fitCells(g.foot.t, hw), color: g.foot.color, bold: true },
-    ],
+    [...ringWords(g), { row: 7, text: fitCells(g.foot.t, hw), color: g.foot.color, bold: true }],
     { cols: hw, rows: 8 },
   ),
   alt: `${g.label} ${pctText(g.used)} ${g.foot.t}`,
   side: [],
 })
 
-const smallHalf = (g: GaugeIn, hw: number): ReactorHalf => {
-  const tw = Math.max(0, hw - 1 - RING_SMALL.w - 2)
-  return {
-    w: hw,
-    pad: 1,
-    svgW: RING_SMALL.w,
-    svgH: 3,
-    svg: ringSvg(RING_SMALL, g.used / 100, g.foot.depleted, []),
-    alt: `${g.label} ${pctText(g.used)}`,
-    side: [
-      [sp(2), { t: g.label, color: F, bold: true }, sp(2), { t: pctText(g.used), color: B, bold: true }],
-      [sp(2), { t: fitCells(g.foot.t, tw), color: g.foot.color, bold: true }],
-      [],
-    ],
-  }
-}
+const smallHalf = (g: GaugeIn, hw: number): ReactorHalf => ({
+  w: hw,
+  pad: 1,
+  svgW: RING_SMALL.w,
+  svgH: 3,
+  svg: ringSvg(RING_SMALL, g.used / 100, g.foot.depleted, []),
+  alt: `${g.label} ${pctText(g.used)}`,
+  side: [...sideWords(g, hw), []],
+})
 
 // The arc reactor section's rows: two rings side by side (big or small), or a bar a window.
 // `svg`: Desktop, the rings one block of pictures, the bars carrying theirs.
@@ -222,36 +208,35 @@ const titled = (title: string, room: number, self: boolean, color: string): Char
   return [{ t: fitCells(title, tw), color, bold: true }, ...(withSelf ? [sp(1), { t: SELF_TEXT, color: F, bold: true }] : [])]
 }
 
+const ctxTone = (pct: number | undefined): string =>
+  pct === undefined ? F : pct >= CONTEXT_ALERT ? E : pct >= CONTEXT_WARN ? A : P
+
+const ctxText = (pct: number | undefined): ChartSeg => ({
+  t: pct === undefined ? '  --' : padCells(`${pct}%`, 4, 'right'),
+  color: ctxTone(pct),
+  bold: true,
+})
+
 const ctxBar = (pct: number | undefined, n: number, svg = false): ChartSeg[] => {
-  const tone = pct === undefined ? F : pct >= CONTEXT_ALERT ? E : pct >= CONTEXT_WARN ? A : P
+  const tone = ctxTone(pct)
   const fill = pct === undefined ? 0 : Math.min(n, Math.max(0, Math.round((pct * n) / 100)))
   const meter: ChartSeg[] = svg
     ? [{ t: '▰'.repeat(fill) + '▱'.repeat(n - fill), color: tone, svg: meterSvg(fill, n, tone), alt: `CTX ${pct === undefined ? '--' : `${pct}%`}` }]
     : [{ t: '▰'.repeat(fill), color: tone }, { t: '▱'.repeat(n - fill), color: M }]
-  return [
-    { t: 'CTX ', color: F },
-    ...meter,
-    sp(1),
-    { t: pct === undefined ? '  --' : padCells(`${pct}%`, 4, 'right'), color: tone, bold: true },
-  ]
+  return [{ t: 'CTX ', color: F }, ...meter, sp(1), ctxText(pct)]
 }
 
-const ctxTone = (pct: number | undefined): string =>
-  pct === undefined ? F : pct >= CONTEXT_ALERT ? E : pct >= CONTEXT_WARN ? A : P
-
+// a card's row between its sides, and its bottom border
+const sided = (segs: ChartSeg[]): ChartSeg[] => [{ t: '│ ', color: F }, ...segs, { t: ' │', color: F }]
 const bottom = (w: number): ChartSeg[] => [{ t: `╰${'─'.repeat(Math.max(0, w - 2))}╯`, color: F }]
 
-const sparkOf = (s: FleetSession, now: number, width: number): string => brailleLine(beatsOf(s.stamps, now), width)
-
-// An idle suit's line: today by the hour, scaled to the fleet's idle peak when given.
-const daySparkOf = (s: FleetSession, width: number, top: number | undefined): string => brailleLine(hourlyOf(s), width, top)
-
-// a suit's line seg: its braille, and on Desktop its picture from the same values
+// A suit's line: the last hour, or an idle one's today by the hour, scaled to the fleet's
+// idle peak when given; its braille, and on Desktop its picture from the same values.
 const sparkSeg = (s: FleetSession, o: SuitOpts, width: number, idle: boolean, color: string): ChartSeg => {
-  const t = idle ? daySparkOf(s, width, o.idleMax) : sparkOf(s, o.now, width)
-  if (o.svg !== true) return { t, color }
-  const svg = idle ? sparkSvg(hourlyOf(s), width, o.idleMax, color) : sparkSvg(beatsOf(s.stamps, o.now), width, undefined, color)
-  return { t, color, svg, alt: idle ? tr('alt.hourlyToday') : tr('alt.lastHour') }
+  const vals = idle ? hourlyOf(s) : beatsOf(s.stamps, o.now)
+  const top = idle ? o.idleMax : undefined
+  const t = brailleLine(vals, width, top)
+  return o.svg ? { t, color, svg: sparkSvg(vals, width, top, color), alt: idle ? tr('alt.hourlyToday') : tr('alt.lastHour') } : { t, color }
 }
 
 // The highest hour of today among `idle`: what SuitOpts.idleMax asks.
@@ -280,22 +265,10 @@ export function wideCard(s: FleetSession, w: number, o: SuitOpts): CardLines {
   const run = s.runSince === undefined ? undefined : fmtAgo(o.now - s.runSince)
   const parts = [s.model ? shortModel(s.model) : undefined, s.tool, run].filter((x): x is string => x !== undefined && x !== '')
   const info = fitCells(parts.join(' · '), Math.max(0, inner - S - 1))
-  const row1: ChartSeg[] = [
-    { t: '│ ', color: F },
-    sparkSeg(s, o, S, false, st.color),
-    sp(inner - S - cellWidth(info)),
-    { t: info, color: F },
-    { t: ' │', color: F },
-  ]
-  const bar = ctxBar(s.contextPct, 10, o.svg === true)
+  const row1 = sided([sparkSeg(s, o, S, false, st.color), sp(inner - S - cellWidth(info)), { t: info, color: F }])
+  const bar = ctxBar(s.contextPct, 10, o.svg)
   const today = fitCells(`TODAY ${fmtBig(s.todayTokens)} · ${fmtUsd(s.todayCost)}`, Math.max(0, inner - segsWidth(bar) - 1))
-  const row2: ChartSeg[] = [
-    { t: '│ ', color: F },
-    ...bar,
-    sp(inner - segsWidth(bar) - cellWidth(today)),
-    { t: today, color: A },
-    { t: ' │', color: F },
-  ]
+  const row2 = sided([...bar, sp(inner - segsWidth(bar) - cellWidth(today)), { t: today, color: A }])
   return { chip, top, body: [row1, row2, bottom(w)] }
 }
 
@@ -315,30 +288,12 @@ export function smallCard(s: FleetSession, w: number, o: SuitOpts): CardLines {
   const fill = Math.max(1, w - 9 - segsWidth(title) - tagW)
   const top: ChartSeg[] = [sp(1), ...title, { t: ` ${'─'.repeat(fill)} `, color: F }, tag, { t: ' ╮', color: F }]
   const inner = Math.max(0, w - 4)
-  const bar = ctxBar(s.contextPct, 5, o.svg === true)
+  const bar = ctxBar(s.contextPct, 5, o.svg)
   const room = inner - segsWidth(bar) - 1
-  const S = room >= 2 ? Math.min(10, room) : 0
-  const used = (S > 0 ? S + 1 : 0) + segsWidth(bar)
-  const mid: ChartSeg[] = [
-    { t: '│ ', color: F },
-    ...(S > 0 ? [sparkSeg(s, o, S, true, P), sp(1)] : []),
-    ...bar,
-    sp(inner - used),
-    { t: ' │', color: F },
-  ]
-  return { chip, top: fitTop(top, w - 4), body: [mid, bottom(w)] }
-}
-
-// keeps a top border within its room when the card is narrower than its title and tag
-const fitTop = (top: ChartSeg[], room: number): ChartSeg[] => {
-  let over = segsWidth(top) - room
-  if (over <= 0) return top
-  return top.map(s => {
-    if (over <= 0 || !/^ ─+ $/.test(s.t)) return s
-    const cut = Math.min(over, s.t.length - 3)
-    over -= cut
-    return { ...s, t: ` ${'─'.repeat(s.t.length - 2 - cut)} ` }
-  })
+  const S = Math.min(10, room)
+  const spark = room >= 2 ? [sparkSeg(s, o, S, true, P), sp(1)] : []
+  const mid = sided([...spark, ...bar, sp(room + 1 - segsWidth(spark))])
+  return { chip, top, body: [mid, bottom(w)] }
 }
 
 const IDLE_W = 6
@@ -368,7 +323,7 @@ export function suitLine(s: FleetSession, w: number, o: SuitOpts & { spark: numb
     sp(tw - segsWidth(title)),
     sp(1),
     ...(spark > 0 ? [sparkSeg(s, o, spark, s.status === 'idle', st.color), sp(1)] : []),
-    { t: s.contextPct === undefined ? '  --' : padCells(`${s.contextPct}%`, 4, 'right'), color: ctxTone(s.contextPct), bold: true },
+    ctxText(s.contextPct),
     ...(idleOn ? [sp(1), { t: padCells(idle, IDLE_W, 'right'), color: F }] : []),
   ]
   return { chip, top, body: [] }
