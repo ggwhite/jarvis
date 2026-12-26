@@ -1083,14 +1083,18 @@ export const register: Register = on => {
       const made = createLearn(
         {
           ...ioOf($),
-          list: async dir => (await $.fs.list(dir)).map(x => ({ name: x.name, kind: x.kind })),
+          list: dir => $.fs.list(dir),
         },
         { home, session, project: e.cwd.split('/').filter(Boolean).pop() ?? '' },
       )
-      // a resumed session reads its own rows first, so no flush can write over them
-      await made.load(now, true)
       learn = made
-      void made.backfill(now)
+      // read in the background: a prompt, the lesson tool and the Lessons page wait for it, and a
+      // resumed session's flush reads its own rows first, so it never writes over them
+      void made.load(now, true).then(() => {
+        lessonsCache = undefined
+        redraw($)
+        return made.backfill(now)
+      })
     } catch {
       // no recorder: the session runs as before
     }
@@ -1456,6 +1460,7 @@ export const register: Register = on => {
     const input = e as unknown as Record<string, unknown>
     const now = await stampNow($)
     const l = learn
+    await l?.ready()
     const text = l && now !== undefined ? l.toolCall(input, now) : tr('lesson.tool.none')
     return text.startsWith('error:') ? { deny: text } : { result: text }
   })
@@ -1740,6 +1745,7 @@ export const register: Register = on => {
     try {
       const l = learn
       if (l && now !== undefined) {
+        await l.ready()
         if (typed) l.prompt(e.text, now)
         // what inject queues and marks injected changes what the page shows
         lessonsCache = undefined
@@ -2001,6 +2007,7 @@ export const register: Register = on => {
     let lessonsView: LessonsView | undefined
     if (shown.page === 'lessons') {
       const l = learn
+      await l?.ready()
       if (!l) lessonsView = { health: [], lessons: [], ledgerPath: ledgerDir(changesHome || '~'), session: sessionId }
       else {
         if (lessonsCache === undefined || lessonsCache.of !== l || now - lessonsCache.at >= LOAD_MS) {

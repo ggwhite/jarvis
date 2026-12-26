@@ -13,6 +13,7 @@ import {
   expiredDays,
   ledgerDir,
   ledgerFile,
+  lessonsDir,
   lessonsFile,
   rowFamily,
   rowsByDay,
@@ -35,7 +36,12 @@ import {
 // The session recorder: this session's dispatch rows and lesson events in memory, written only to
 // files named with this session's id; every other session's files are read, never written.
 
-export type LearnIo = ChangesIo & { list: (dir: string) => Promise<{ name: string; kind: string }[]> }
+// a directory's entry; without a size and time its file is read on every load
+export type LearnEntry = { name: string; kind: string; size?: number; mtimeMs?: number }
+export type LearnIo = ChangesIo & { list: (dir: string) => Promise<LearnEntry[]> }
+
+// one of other sessions' files as last read
+type Held = { size?: number; mtimeMs?: number; text: string; rows: DispatchRow[]; events: LessonEvent[] }
 
 export type LearnOptions = { home: string; session: string; project: string; agentFiles?: string[] }
 
@@ -60,6 +66,8 @@ export type Learn = {
   due(now: number): boolean
   /** Reads the ledger and every session's lesson events again; true when it found something new. */
   load(now: number, force?: boolean): Promise<boolean>
+  /** Settles once a load under way is done; at once when there is none. */
+  ready(): Promise<void>
   backfill(now: number): Promise<number>
   lessons(now: number): Lesson[]
   health14(now: number): HealthRow[]
@@ -139,13 +147,12 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
   const own = new Map<string, DispatchRow>()
   let events: LessonEvent[] = []
   let others: DispatchRow[] = []
-  // lesson event files of other sessions, by file name
-  let otherEvents = new Map<string, LessonEvent[]>()
+  // every other session's files, by path
+  let held = new Map<string, Held>()
+  let loading: Promise<boolean> | undefined
   let backfillSeen = false
   // this session's own files have been read whole: only then may a flush write over them
   let adopted = false
-  // what the last load read of other sessions' files, to tell whether the next one found anything new
-  let lastRead = ''
   let retained = false
   let backfilled = false
   let loadedAt: number | undefined
@@ -161,7 +168,7 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
 
   const list = (dir: string) => safe(() => io.list(dir), [])
   // a directory's entries: none when it is not there, undefined when it is there and could not be read
-  const listing = async (dir: string): Promise<{ name: string; kind: string }[] | undefined> => {
+  const listing = async (dir: string): Promise<LearnEntry[] | undefined> => {
     try {
       return await io.list(dir)
     } catch {
@@ -183,9 +190,9 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
   const allRows = (): DispatchRow[] => dedupe([...own.values(), ...others])
 
   const allEvents = (): LessonEvent[] => {
-    const files = new Map(otherEvents)
-    files.set(`${session}.jsonl`, events)
-    return [...files.keys()].sort().flatMap(name => files.get(name)!)
+    const files = new Map([...held].filter(([, h]) => h.events.length > 0).map(([path, h]) => [path, h.events]))
+    files.set(lessonsFile(home, session), events)
+    return [...files.keys()].sort().flatMap(path => files.get(path)!)
   }
 
   const lessons = (now: number): Lesson[] => {
@@ -222,83 +229,68 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
     queued.set(key, 'apply')
   }
 
-  const load = async (now: number, force = false): Promise<boolean> => {
-    if (!on) return false
-    if (!force && loadedAt !== undefined && now - loadedAt < LOAD_MS) return false
+  // One of other sessions' files, decoded; the copy held from the last load while its size and
+  // time have not moved (a listing without them always reads). Undefined when it cannot be read.
+  const heldFile = async (path: string, e: LearnEntry): Promise<Held | undefined> => {
+    const old = held.get(path)
+    if (old && e.mtimeMs !== undefined && old.mtimeMs === e.mtimeMs && old.size === e.size) return old
+    const text = await read(path)
+    if (text === undefined) return undefined
+    if (old?.text === text) return { ...old, size: e.size, mtimeMs: e.mtimeMs }
+    const isLessons = path.startsWith(lessonsDir(home))
+    return { size: e.size, mtimeMs: e.mtimeMs, text, rows: isLessons ? [] : decodeRows(text).map(normal), events: isLessons ? decodeEvents(text) : [] }
+  }
+
+  const loadNow = async (now: number): Promise<boolean> => {
     loadedAt = now
-    // this session's own files were all read
-    let whole = true
-    // other sessions' files as read, to compare with the last load
-    const seen: string[] = []
     const root = ledgerDir(home)
     const days = await listing(root)
-    if (days === undefined) whole = false
     const names = (days ?? []).filter(e => e.kind === 'dir' && DAY_NAME.test(e.name)).map(e => e.name)
     const expired = expiredDays(names, now)
     if (!retained) {
       retained = true
       for (const d of expired) await run(['/bin/rm', '-rf', `${root}/${d}`])
     }
-    const rows: DispatchRow[] = []
-    const mine: DispatchRow[] = []
-    let sawBackfill = false
-    for (const day of names.filter(n => !expired.includes(n)).sort()) {
-      const files = await listing(`${root}/${day}`)
-      if (files === undefined) whole = false
-      for (const f of files ?? []) {
-        if (f.kind !== 'file' || !f.name.endsWith('.jsonl')) continue
-        if (f.name === BACKFILL_FILE) sawBackfill = true
-        const own = f.name === `${session}.jsonl`
-        const text = await read(`${root}/${day}/${f.name}`)
-        if (text === undefined) {
-          if (own) whole = false
-          continue
-        }
-        const decoded = decodeRows(text).map(normal)
-        if (own) mine.push(...decoded)
-        else {
-          rows.push(...decoded)
-          seen.push(`${day}/${f.name}\n${text}`)
-        }
-      }
-    }
-    others = rows
-    backfillSeen = backfillSeen || sawBackfill
+    const dirs = [...names.filter(n => !expired.includes(n)).sort().map(n => `${root}/${n}`), lessonsDir(home)]
+    const listed = await Promise.all(dirs.map(listing))
+    const paths = listed.flatMap((files, i) =>
+      (files ?? []).filter(f => f.kind === 'file' && f.name.endsWith('.jsonl')).map(f => ({ path: `${dirs[i]}/${f.name}`, entry: f })),
+    )
+    const mine = paths.filter(p => p.entry.name === `${session}.jsonl`)
+    const theirs = paths.filter(p => p.entry.name !== `${session}.jsonl`)
+    const found = await Promise.all(theirs.map(async p => [p.path, await heldFile(p.path, p.entry)] as const))
+    const next = new Map(found.filter((x): x is [string, Held] => x[1] !== undefined))
+    let changed = next.size !== held.size || [...next].some(([path, h]) => h.text !== held.get(path)?.text)
+    held = next
+    if (changed) others = [...held.values()].flatMap(h => h.rows)
+    backfillSeen ||= theirs.some(p => p.entry.name === BACKFILL_FILE)
 
-    const lessonDir = `${home}/.claude/jarvis/lessons`
-    const byFile = new Map<string, LessonEvent[]>()
-    let mineEvents: LessonEvent[] = []
-    const lessonFiles = await listing(lessonDir)
-    if (lessonFiles === undefined) whole = false
-    for (const f of lessonFiles ?? []) {
-      if (f.kind !== 'file' || !f.name.endsWith('.jsonl')) continue
-      const own = f.name === `${session}.jsonl`
-      const text = await read(`${lessonDir}/${f.name}`)
-      if (text === undefined) {
-        if (own) whole = false
-        continue
-      }
-      if (own) mineEvents = decodeEvents(text)
-      else {
-        byFile.set(f.name, decodeEvents(text))
-        seen.push(`lessons/${f.name}\n${text}`)
-      }
-    }
-    otherEvents = byFile
-
-    let changed = false
     // a resumed session: keep what its own files already hold, so the next flush does not drop it;
     // a read that failed adopts nothing, and the next load tries again
-    if (!adopted && whole) {
-      adopted = true
-      changed = mine.length > 0 || mineEvents.length > 0
-      for (const r of mine) if (!own.has(r.id)) own.set(r.id, r)
-      const have = new Set(events.map(e => JSON.stringify(e)))
-      events = [...mineEvents.filter(e => !have.has(JSON.stringify(e))), ...events]
+    if (!adopted && days !== undefined && !listed.includes(undefined)) {
+      const texts = await Promise.all(mine.map(async p => ({ ...p, text: await read(p.path) })))
+      if (texts.every(x => x.text !== undefined)) {
+        adopted = true
+        const [ownEvents, ownRows] = [texts.filter(x => x.path === lessonsFile(home, session)), texts.filter(x => x.path !== lessonsFile(home, session))]
+        const mineRows = ownRows.flatMap(x => decodeRows(x.text ?? '').map(normal))
+        const mineEvents = ownEvents.flatMap(x => decodeEvents(x.text ?? ''))
+        changed ||= mineRows.length > 0 || mineEvents.length > 0
+        for (const r of mineRows) if (!own.has(r.id)) own.set(r.id, r)
+        const have = new Set(events.map(e => JSON.stringify(e)))
+        events = [...mineEvents.filter(e => !have.has(JSON.stringify(e))), ...events]
+      }
     }
-    const print = seen.join('\0')
-    if (print !== lastRead) changed = true
-    lastRead = print
+    return changed
+  }
+
+  // one load at a time: a second caller waits for the one under way
+  const load = async (now: number, force = false): Promise<boolean> => {
+    if (!on) return false
+    if (loading) return loading
+    if (!force && loadedAt !== undefined && now - loadedAt < LOAD_MS) return false
+    loading = safe(() => loadNow(now), false)
+    const changed = await loading
+    loading = undefined
     return changed
   }
 
@@ -495,7 +487,9 @@ export function createLearn(io: LearnIo, opts: LearnOptions): Learn {
       return on && dirty && now - flushedAt >= FLUSH_MS
     },
 
-    load: (now, force) => safe(() => load(now, force), false),
+    load,
+
+    ready: async () => void (await loading),
 
     backfill: now => safe(() => backfill(now), 0),
 

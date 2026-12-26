@@ -1,4 +1,4 @@
-import type { DispatchRow, Verdict } from './ledger'
+import { type DispatchRow, type Verdict, groupBy } from './ledger'
 
 // Flag rules: which dispatches look like they went wrong, judged from ledger rows alone.
 
@@ -77,11 +77,13 @@ export function sessionFlags(rows: readonly DispatchRow[]): Map<string, FlagKind
     const list = out.get(id)
     if (list && !list.includes(kind)) list.push(kind)
   }
+  // a failed verdict lands on the worker its session finished last before the verifier began
+  const workers = groupBy(rows.filter(r => r.type === 'worker'), r => r.session)
   for (const v of rows) {
     if (v.type !== 'verifier' || v.verdict !== 'fail') continue
     let target: DispatchRow | undefined
-    for (const w of rows) {
-      if (w.type !== 'worker' || w.session !== v.session || w.doneAt === undefined || w.doneAt > v.at) continue
+    for (const w of workers.get(v.session) ?? []) {
+      if (w.doneAt === undefined || w.doneAt > v.at) continue
       if (!target || w.doneAt > target.doneAt!) target = w
     }
     if (target) add(target.id, 'verify-fail')

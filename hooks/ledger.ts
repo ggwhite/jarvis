@@ -53,7 +53,8 @@ export function dayKey(ms: number): string {
 
 export const ledgerDir = (home: string): string => `${home}/.claude/jarvis/ledger`
 export const ledgerFile = (home: string, day: string, session: string): string => `${ledgerDir(home)}/${day}/${session}.jsonl`
-export const lessonsFile = (home: string, session: string): string => `${home}/.claude/jarvis/lessons/${session}.jsonl`
+export const lessonsDir = (home: string): string => `${home}/.claude/jarvis/lessons`
+export const lessonsFile = (home: string, session: string): string => `${lessonsDir(home)}/${session}.jsonl`
 
 export function encodeRows(rows: readonly DispatchRow[]): string {
   return rows.map(r => `${JSON.stringify(r)}\n`).join('')
@@ -94,17 +95,20 @@ export function dedupe(rows: readonly DispatchRow[]): DispatchRow[] {
   return [...byId.values()]
 }
 
-/** Groups by the day a row was spawned, so a row finished after midnight is still written once. */
-export function rowsByDay(rows: readonly DispatchRow[]): Map<string, DispatchRow[]> {
-  const out = new Map<string, DispatchRow[]>()
-  for (const r of rows) {
-    const k = dayKey(r.at)
-    const list = out.get(k)
-    if (list) list.push(r)
-    else out.set(k, [r])
+/** The items by key, each group and the groups themselves in the order first met. */
+export function groupBy<T>(items: readonly T[], keyOf: (x: T) => string): Map<string, T[]> {
+  const out = new Map<string, T[]>()
+  for (const x of items) {
+    const key = keyOf(x)
+    const group = out.get(key)
+    if (group) group.push(x)
+    else out.set(key, [x])
   }
   return out
 }
+
+/** Groups by the day a row was spawned, so a row finished after midnight is still written once. */
+export const rowsByDay = (rows: readonly DispatchRow[]): Map<string, DispatchRow[]> => groupBy(rows, r => dayKey(r.at))
 
 /** Day folders older than RETAIN_DAYS; names that are not a plain date are never returned. */
 export function expiredDays(days: readonly string[], now: number): string[] {
@@ -130,14 +134,8 @@ export function dispatchHealth(
   now: number,
 ): HealthRow[] {
   const since = now - HEALTH_DAYS * DAY_MS
-  const groups = new Map<string, DispatchRow[]>()
-  for (const r of rows) {
-    if (r.doneAt === undefined || r.at < since) continue
-    const k = `${r.type}\u0000${r.family}`
-    const list = groups.get(k)
-    if (list) list.push(r)
-    else groups.set(k, [r])
-  }
+  const recent = rows.filter(r => r.doneAt !== undefined && r.at >= since)
+  const groups = groupBy(recent, r => `${r.type}\u0000${r.family}`)
   const out: HealthRow[] = []
   for (const list of groups.values()) {
     const first = list[0]!

@@ -1,6 +1,6 @@
 import { type FlagKind, sessionFlags } from './flags'
 import { type MsgKey, localized, t } from './i18n'
-import { type DispatchRow, dayKey } from './ledger'
+import { type DispatchRow, dayKey, groupBy } from './ledger'
 
 // Lessons: flag keys folded with the lesson event log into states, metrics and the texts Jarvis injects.
 
@@ -118,30 +118,16 @@ function detailOf(r: DispatchRow): string {
 export function foldLessons(rows: readonly DispatchRow[], events: readonly LessonEvent[], now: number): Lesson[] {
   const flags = sessionFlags(rows)
   // key to its flagged rows, oldest first
-  const flagged = new Map<string, DispatchRow[]>()
-  const addFlagged = (key: string, r: DispatchRow): void => {
-    const list = flagged.get(key)
-    if (list) list.push(r)
-    else flagged.set(key, [r])
-  }
-  for (const r of rows) {
-    for (const kind of flags.get(r.id) ?? []) addFlagged(lessonKey(kind, r), r)
-  }
-  for (const list of flagged.values()) list.sort((a, b) => a.at - b.at)
-
-  const byKey = new Map<string, LessonEvent[]>()
+  const strikesOf = rows.flatMap(r => (flags.get(r.id) ?? []).map(kind => ({ key: lessonKey(kind, r), r })))
+  const flagged = groupBy(strikesOf.sort((a, b) => a.r.at - b.r.at), x => x.key)
   // a stable sort, so events at the same time keep file order
-  for (const e of [...events].sort((a, b) => a.at - b.at)) {
-    const list = byKey.get(e.key)
-    if (list) list.push(e)
-    else byKey.set(e.key, [e])
-  }
+  const byKey = groupBy([...events].sort((a, b) => a.at - b.at), e => e.key)
 
   const out: Lesson[] = []
   for (const key of new Set([...flagged.keys(), ...byKey.keys()])) {
     const parts = keyParts(key)
     if (!parts) continue
-    const hits = flagged.get(key) ?? []
+    const hits = (flagged.get(key) ?? []).map(x => x.r)
     const strikes = (since: number): number => {
       const from = Math.max(now - WINDOW_MS, since)
       return hits.filter(r => r.at >= from).length
@@ -206,16 +192,20 @@ export function foldLessons(rows: readonly DispatchRow[], events: readonly Lesso
       .slice(-EVIDENCE_MAX)
       .reverse()
       .map(r => ({ at: r.at, project: r.project, desc: r.desc, detail: detailOf(r) }))
-    if (state === 'applied' && l.appliedAt !== undefined) l.measure = measureOf(rows, key, l.appliedAt)
+    if (state === 'applied' && l.appliedAt !== undefined) l.measure = measureOf(rows, key, l.appliedAt, flags)
     out.push(l)
   }
   return out.sort((a, b) => b.strikes - a.strikes || a.key.localeCompare(b.key))
 }
 
 /** Flag rate of the key's group in the 30 days before `appliedAt` against the rate since. */
-export function measureOf(rows: readonly DispatchRow[], key: string, appliedAt: number): Measure {
+export function measureOf(
+  rows: readonly DispatchRow[],
+  key: string,
+  appliedAt: number,
+  flags: ReadonlyMap<string, readonly FlagKind[]> = sessionFlags(rows),
+): Measure {
   const parts = keyParts(key)
-  const flags = sessionFlags(rows)
   let beforeN = 0
   let afterN = 0
   let beforeHit = 0
