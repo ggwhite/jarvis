@@ -116,23 +116,29 @@ export type Spawned = {
   workflow?: { runId: string; agentIndex: number }
 }
 
+// a session runs a handful of models, looked up for every row of every drawing
+const perModel = <T>(f: (id: string) => T): ((id: string) => T) => {
+  const held = new Map<string, { of: T }>()
+  return id => {
+    const hit = held.get(id) ?? { of: f(id) }
+    held.set(id, hit)
+    return hit.of
+  }
+}
+
 // The family named in any model id, whatever generation: for display.
-export function nameFamilyOf(id: string): Family | undefined {
+export const nameFamilyOf = perModel((id): Family | undefined => {
   const lower = id.toLowerCase()
   return FAMILIES.find(f => lower.includes(f))
-}
+})
 
 // The family of a generation 5 model (or a bare alias); undefined means unpriced.
-export function familyOf(id: string): Family | undefined {
+export const familyOf = perModel((id): Family | undefined => {
   const lower = id.toLowerCase().trim()
-  for (const f of FAMILIES) {
-    if (new RegExp(`^${f}(?:\\[[^\\]]*\\])?$`).test(lower)) return f
-    if (new RegExp(`(?:^|[^a-z])${f}-5(?!\\d)`).test(lower)) return f
-  }
-  return undefined
-}
+  return FAMILIES.find(f => new RegExp(`^${f}(?:\\[[^\\]]*\\])?$|(?:^|[^a-z])${f}-5(?!\\d)`).test(lower))
+})
 
-export function shortModel(id: string): string {
+export const shortModel = perModel((id): string => {
   const family = nameFamilyOf(id)
   if (!family) return id === '' ? '?' : id
   const lower = id.toLowerCase()
@@ -142,7 +148,7 @@ export function shortModel(id: string): string {
   const name = FAMILY_NAME[family]
   if (!hit || hit[1] === undefined) return name
   return hit[2] === undefined ? `${name} ${hit[1]}` : `${name} ${hit[1]}.${hit[2]}`
-}
+})
 
 // Shown token count: input + output only; cache traffic is left out.
 export function tokenTotal(t: Tokens): number {
@@ -895,11 +901,11 @@ export function bootStage(ms: number): BootStage | undefined {
 export type Lock = 'lost' | 'relocked'
 
 export function lockOf(events: readonly JarvisEvent[], actor: string, now: number): Lock | undefined {
-  const own = events.filter(ev => ev.actor === actor)
-  const last = own[own.length - 1]
+  const at = events.findLastIndex(ev => ev.actor === actor)
+  const last = events[at]
   if (!last) return undefined
   if (!last.ok) return 'lost'
-  const prev = own[own.length - 2]
+  const prev = events.findLast((ev, i) => i < at && ev.actor === actor)
   if (prev && !prev.ok && prev.tool === last.tool && now - (last.ts + last.ms) < RELOCK_MS) return 'relocked'
   return undefined
 }

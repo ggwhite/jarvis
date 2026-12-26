@@ -398,16 +398,16 @@ const splitPress = (segs: readonly Seg[]): { lead: Seg[]; label: Seg[]; rest: Se
   return { lead: live.slice(0, i), label: live.slice(i, end), rest: live.slice(end) }
 }
 
-// The segments as few nodes as draw the same: blanks join the word before them, and words of one
-// look each other. Every node costs the engine far more than its text.
-function joined(segs: readonly Seg[]): Seg[] {
+// The segments with each blank one drawn as part of a padded word before it: a node costs the
+// engine far more than its text.
+function spacedIn(segs: readonly Seg[]): Seg[] {
   const out: Seg[] = []
   for (const s of segs) {
     if (s.t === '') continue
     const last = out.at(-1)
-    const flat = last !== undefined && !last.bg && !last.inverse && !s.bg && !s.inverse
-    if (flat && (s.t.trim() === '' || (last.color === s.color && !last.bold === !s.bold))) last.t += s.t
-    else out.push({ ...s })
+    if (last?.t.endsWith(' ') && s.t.trim() === '' && !last.bg && !last.inverse && !s.bg && !s.inverse) {
+      out[out.length - 1] = { ...last, t: last.t + s.t }
+    } else out.push(s)
   }
   return out
 }
@@ -516,7 +516,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   // Desktop: rules and padding side by side in one ink drawn as one picture of lines, so they
   // meet and take exactly their cells; padding alone stays an empty cell box
   const texts = (segs: readonly Seg[]): RenderElement[] => {
-    if (!svgOn) return joined(segs).map(textNode)
+    if (!svgOn) return spacedIn(segs).map(textNode)
     // a spacer stays even with no cells: what follows it keeps to the line's end
     const live = segs.filter(s => s.t !== '' || s.fill)
     const out: RenderElement[] = []
@@ -550,7 +550,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   }
 
   // a Button holds only text: its segments drawn as glyphs whatever the surface
-  const plainTexts = (segs: readonly Seg[]) => (svgOn ? segs.filter(s => s.t !== '') : joined(segs)).map(textNode)
+  const plainTexts = (segs: readonly Seg[]) => (svgOn ? segs.filter(s => s.t !== '') : spacedIn(segs)).map(textNode)
 
   // Desktop: a line with a spacer spans its cells, so the spacer has room to take up
   const spanOf = (segs: readonly Seg[]) => (svgOn && segs.some(s => s.fill) ? { width: segsWidth(segs) } : {})
@@ -648,7 +648,18 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   const gapBlock = (): Block => ({ h: 1, node: <Box height={1} flexShrink={0} /> })
   const gaps = (n: number): Block[] => (n > 0 ? [gapBlock()] : [])
 
-  const card = (spec: CardSpec, height: number): Block => {
+  // Which rows of a card `above` rows down a page of `pageH` rows are in the pane's window. The
+  // rest are scrolled away: their words are drawn in one look, as every node costs the engine far
+  // more than its text.
+  const windowRows = rows - 2
+  const seenIn = (above: number, pageH: number) => {
+    const top = Math.min(Math.max(0, pageH - windowRows), ctx.pageTop ?? 0)
+    return (y: number) => !grow || (above + y >= top && above + y < top + windowRows)
+  }
+  const wordsOf = (segs: readonly Seg[]): Seg => ({ t: segs.map(s => s.t).join('') })
+
+  // `seen`: which of its rows are drawn in full, counted from its upper border
+  const card = (spec: CardSpec, height: number, seen: (y: number) => boolean = () => true): Block => {
     const inner = Math.max(1, spec.w - 4)
     return {
       h: height,
@@ -662,7 +673,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
           borderColor={spec.color}
           {...(svgOn ? { overflow: 'hidden' as const } : {})}
         >
-          {spec.lines.map(l => (Array.isArray(l) ? lineNode(clip(l, inner)) : l.node))}
+          {spec.lines.map((l, i) => (!Array.isArray(l) ? l.node : seen(i + 1) ? lineNode(clip(l, inner)) : lineNode([wordsOf(l)])))}
         </Box>
       ),
     }
@@ -890,6 +901,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     empty: string,
     fill: boolean,
     withActor = true,
+    above?: number,
   ): Block => {
     const inner = cols - 4
     const shown = eventRows(list).slice(-Math.max(1, room - 3))
@@ -900,7 +912,8 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     const line = (r: EventRow): Seg[] =>
       r.kind === 'break' ? breakLine(r.ts, inner) : eventLine(r.ev, r.outcome, inner, toolW, markW, withActor)
     const body: Line[] = shown.length === 0 ? [[{ t: empty, color: FRAME }]] : shown.map(line)
-    return card({ w: cols, color: EVENT_COLOR, lines: [head, ...body] }, fill ? Math.max(room, body.length + 3) : body.length + 3)
+    const height = fill ? Math.max(room, body.length + 3) : body.length + 3
+    return card({ w: cols, color: EVENT_COLOR, lines: [head, ...body] }, height, above === undefined ? undefined : seenIn(above, above + height))
   }
 
   // ---- 統計 ---------------------------------------------------------------
@@ -1133,16 +1146,16 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   const agentsIn = (u: ListUnit) => (u.kind === 'agent' ? 1 : u.agents.length)
 
   // The list's rows, top to bottom, with the latest `shownFinished` finished units.
+  const sectionLabel: Record<string, Seg> = {
+    running: { t: tr('squad.running', { n: view.running.length }), color: FRAME },
+    stale: { t: tr('squad.stale', { n: view.stale.length }), color: FRAME },
+    finished: { t: tr('squad.finished', { n: view.finished.length }), color: FRAME },
+  }
   const listItems = (shownFinished: number): Item[] => {
-    const label: Record<string, Seg> = {
-      running: { t: tr('squad.running', { n: view.running.length }), color: FRAME },
-      stale: { t: tr('squad.stale', { n: view.stale.length }), color: FRAME },
-      finished: { t: tr('squad.finished', { n: view.finished.length }), color: FRAME },
-    }
     const items: Item[] = []
     for (const section of view.sections) {
       // one section needs no header: the title's counts already say what it is
-      if (view.sections.length > 1) items.push({ kind: 'section', seg: label[section.status] ?? { t: '' } })
+      if (view.sections.length > 1) items.push({ kind: 'section', seg: sectionLabel[section.status] ?? { t: '' } })
       const cap = section.status === 'finished' ? shownFinished : Infinity
       for (const u of section.units.slice(0, cap)) {
         if (u.kind === 'agent') {
@@ -1189,7 +1202,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     return a.status === 'running' && n === 0 ? '' : fmtK(n)
   }
 
-  const agentBlock = (shownFinished: number, room: number): Block => {
+  const agentBlock = (shownFinished: number, room: number, seen: (y: number) => boolean): Block => {
     const inner = cols - 4
     const done = view.finished.filter(a => a.status === 'done').length
     const failed = view.finished.length - done
@@ -1247,7 +1260,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     const descW = Math.max(0, descOf(rowFit))
     const icW = iconW(compact)
 
-    const row = (a: JarvisAgent, member?: 'mid' | 'last'): Line => {
+    const row = (a: JarvisAgent, isSeen: boolean, member?: 'mid' | 'last'): Line => {
       const p = phase(a)
       const { n, color } = memberOf(a)
       const live = isLive(p)
@@ -1288,6 +1301,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
       // Only the mark is the Button, so a pointer over the card inverts it alone.
       const [mark, ...rest] = segs
       const chip: Seg[] = [mark && mark.t !== '' ? mark : sp(1)]
+      const descAt = rest.length - rightCol.length - 1
       return {
         h: 1,
         node: (
@@ -1298,7 +1312,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
                 {plainTexts(chip)}
               </Button>,
             )}
-            {texts(rest)}
+            {texts(isSeen ? rest : [wordsOf(rest.slice(0, descAt)), ...rest.slice(descAt, descAt + 1), wordsOf(rest.slice(descAt + 1))])}
           </Box>
         ),
       }
@@ -1326,14 +1340,14 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
       ]
     }
 
-    const body: Line[] = items.map(x =>
+    const body: Line[] = items.map((x, i) =>
       x.kind === 'section'
         ? [x.seg]
         : x.kind === 'group'
           ? groupHead(x.u)
           : x.kind === 'more'
             ? [{ t: tr('common.more', { n: x.n }), color: FRAME }]
-            : row(x.a, x.member),
+            : row(x.a, seen(i + 2), x.member),
     )
     const fit = Math.max(4, room - 3)
     const lines =
@@ -2633,7 +2647,9 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     if (withRecent) recent = Math.max(recent, Math.min(total, room - listHeight(shown) - 3))
     // short of rows, every finished subagent is still listed, the cards after it as they were
     const listedFinished = grow ? finishedUnits.length : shown
-    blocks.push(...(suit ? [suit] : []), agentBlock(listedFinished, listHeight(listedFinished)), ...gaps(listGap), flight)
+    const listH = listHeight(listedFinished)
+    const seen = seenIn(suit?.h ?? 0, (suit?.h ?? 0) + listH + flight.h + recentRoom())
+    blocks.push(...(suit ? [suit] : []), agentBlock(listedFinished, listH, seen), ...gaps(listGap), flight)
     if (withRecent)
       blocks.push(...gaps(recentGap), eventCard([title(TITLE_ICON.recent, tr('title.recent'), PRIMARY)], view.events, recentH(recent), tr('log.noCalls'), false))
   } else if (page === 'log') {
@@ -2647,7 +2663,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
       [{ t: tr('log.total', { total, max: MAX_EVENTS }), color: FRAME }],
       cols - 4,
     )
-    blocks.push(eventCard(head, list, Math.max(MIN_EVENT_ROWS + 3, left(), grow ? eventRows(list).length + 3 : 0), tr('log.noCalls'), true))
+    blocks.push(eventCard(head, list, Math.max(MIN_EVENT_ROWS + 3, left(), grow ? eventRows(list).length + 3 : 0), tr('log.noCalls'), true, true, 0))
   } else if (page === 'detail' && selected) {
     blocks.push(detailBlock(selected))
     const own = view.events.filter(ev => ev.actor === selected.id)
@@ -2658,7 +2674,9 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
     )
     const gap = left() - cardGap >= MIN_EVENT_ROWS + 3 ? cardGap : 0
     blocks.push(...gaps(gap))
-    blocks.push(eventCard(head, own, Math.max(MIN_EVENT_ROWS + 3, left(), grow ? eventRows(own).length + 3 : 0), tr('log.subagentNoCalls'), true, false))
+    const above = blocks.slice(2).reduce((n, b) => n + b.h, 0)
+    const room = Math.max(MIN_EVENT_ROWS + 3, left(), grow ? eventRows(own).length + 3 : 0)
+    blocks.push(eventCard(head, own, room, tr('log.subagentNoCalls'), true, false, above))
   } else if (page === 'roleDetail' && roleShown) {
     blocks.push(roleBlock(roleShown, left()))
   } else if (page === 'fleet') {
@@ -2713,9 +2731,7 @@ export function drawCockpit(ui: Ui, view: Cockpit, ctx: Ctx): RenderElement {
   // them, moved by the wheel, the two bars pinned over it: the pane is its rows tall and the
   // engine has nothing to scroll. The 任務 page scrolls its board within its own card.
   const [titleRow, tabRow, ...body] = blocks
-  const headH = (titleRow?.h ?? 0) + (tabRow?.h ?? 0)
   const bodyH = body.reduce((n, b) => n + b.h, 0) + (footer ? 1 : 0)
-  const windowRows = rows - headH
   const pageMax = grow && page !== 'tasks' && windowRows > 0 ? Math.max(0, bodyH - windowRows) : 0
   const pageTop = Math.min(pageMax, Math.max(0, ctx.pageTop ?? 0))
   ctx.pageDrawn?.(pageTop, pageMax)

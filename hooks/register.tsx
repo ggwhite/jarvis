@@ -997,7 +997,7 @@ export const register: Register = on => {
     await hydrate($, s)
     const elements = $.ui.resolve(e)
     const t = await read($, tick)
-    const { ui: shown, eventTotal: total, ...kept } = await readHeld($)
+    const { ui: shown, eventTotal: total, ...kept } = await readHeld($, s)
     const quota = await read($, standbyQuota)
     const frame = await read($, suit)
     // no clock: the last tick's time stands

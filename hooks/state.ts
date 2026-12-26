@@ -39,12 +39,13 @@ export const createHeld = () => ({
 export type Held = ReturnType<typeof createHeld>
 type Key = Exclude<keyof Held, 'loading'>
 
-// What a drawing reads; the board apart, so only the 任務 page is drawn again when it changes.
-export async function readHeld($: State): Promise<Omit<Held, 'tasks' | 'loading'>> {
+// What a drawing reads; the board apart, so only the 任務 page is drawn again when it changes. The
+// events come from memory: the total, written with each of them, has the pane drawn again.
+export async function readHeld($: State, held: Held): Promise<Omit<Held, 'tasks' | 'loading'>> {
   return {
     agents: await read($, agents),
     main: await read($, main),
-    events: await read($, events),
+    events: held.events,
     inflight: await read($, inflight),
     ui: await read($, ui),
     eventTotal: await read($, eventTotal),
@@ -58,7 +59,7 @@ export function readBoard($: State): Promise<JarvisTaskBoard> {
 // Reads back what the session already holds, once; every hook that uses it waits for this first.
 export function hydrate($: State, held: Held): Promise<void> {
   held.loading ??= (async () => {
-    const kept = await quiet(async () => ({ ...(await readHeld($)), tasks: await readBoard($) }))
+    const kept = await quiet(async () => ({ ...(await readHeld($, held)), events: await read($, events), tasks: await readBoard($) }))
     Object.assign(held, kept)
   })()
   return held.loading
