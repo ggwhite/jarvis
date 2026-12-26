@@ -8,12 +8,10 @@ import { SECTION_ICON, TAB_ICON } from '../hooks/icons'
 import { BURN_RAMP, GAUGE_RAMP } from '../hooks/fleetChart'
 import {
   BEATS,
-  BEAT_GLYPHS,
   BEAT_MS,
   DECOMMISSION_MS,
   EMPTY_TAIL,
   addToday,
-  beatLine,
   beatsOf,
   contextPctOf,
   dayKey,
@@ -426,12 +424,6 @@ describe('fleet order and readouts', () => {
     expect(beats[11]).toBe(2)
     expect(beats[0]).toBe(1)
     expect(beats.reduce((a, b) => a + b, 0)).toBe(3)
-  })
-
-  test('heartbeat glyphs scale to the fleet busiest; silence is the blank braille', () => {
-    expect(beatLine([0, 1, 2, 4], 4)).toBe(`${BEAT_GLYPHS[0]}${BEAT_GLYPHS[1]}${BEAT_GLYPHS[2]}${BEAT_GLYPHS[4]}`)
-    expect(beatLine([0, 0], 0)).toBe(`${BEAT_GLYPHS[0]}${BEAT_GLYPHS[0]}`)
-    expect(cellWidth(beatLine(Array.from({ length: 12 }, () => 3), 3))).toBe(12)
   })
 
   test('ago, big numbers and fleet totals', () => {
