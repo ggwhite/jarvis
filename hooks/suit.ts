@@ -47,27 +47,39 @@ const OY = 1
 // the canvas, a blank row and its two lines of text
 export const SUIT_BLOCK_ROWS = SUIT_CANVAS_ROWS + 3
 
-const SUIT_COLOR: Record<string, string> = {
+// A pixel's color by its code: the art's own, and those a pose sets.
+// Y the eyes' glint; K the arc reactor's; A plain accent; H a palm; P a palm firing.
+const PX_COLOR: Record<string, string> = {
   R: THEME.suitRed,
   G: THEME.suitGold,
   E: THEME.accent,
   C: THEME.accent,
   W: THEME.bright,
   D: THEME.muted,
+  Y: THEME.bright,
+  K: THEME.bright,
+  A: THEME.accent,
+  H: THEME.accent,
+  P: THEME.bright,
 }
+
+const artLeft = (row: string): number => Math.floor((SUIT_COLS - row.length) / 2)
+
+// the art never changes: drawn once, when first asked for
+let artPixels: Pixels | undefined
+let artCells: Cell[][] | undefined
 
 // The suit's art as pixels, each row centered to SUIT_COLS: what suitCells draws as cells.
 export function suitArtPixels(): Pixels {
-  return SUIT_ART.map(r => {
-    const left = Math.floor((SUIT_COLS - r.length) / 2)
-    return [...r.padStart(left + r.length, '.').padEnd(SUIT_COLS, '.')].map(ch => SUIT_COLOR[ch])
-  })
+  artPixels ??= SUIT_ART.map(r => [...r.padStart(artLeft(r) + r.length, '.').padEnd(SUIT_COLS, '.')].map(ch => PX_COLOR[ch]))
+  return artPixels
 }
 
 // The suit as cells: two pixels to a cell, half blocks only, a cell of one color the top
 // half over a background of the same.
 export function suitCells(): Cell[][] {
-  return pixelsToCells(suitArtPixels()).map(row => row.map(c => (c.ch === '█' && c.fg ? { ch: '▀', fg: c.fg, bg: c.fg } : c)))
+  artCells ??= pixelsToCells(suitArtPixels(), true)
+  return artCells
 }
 
 // A power readout's meter, in cells.
@@ -99,12 +111,13 @@ export function fmtUptime(ms: number): string {
   return `${Math.floor(h / 24)}d${h % 24}h`
 }
 
+// The cells a label, its space and a value take.
+const bareW = (label: string, value: string): number => (label === '' ? 0 : cellWidth(label) + 1) + cellWidth(value)
+
 // The meter's cells a readout keeps in `width`: it gives way a cell at a time, its label
 // and value never; 0 drops the meter and its space.
 export function readoutMeterW(r: Readout, width: number): number {
-  if (!r.meter) return 0
-  const bare = (r.label === '' ? 0 : cellWidth(r.label) + 1) + cellWidth(r.value)
-  return Math.max(0, Math.min(POWER_METER_W, width - bare - 1))
+  return r.meter ? Math.max(0, Math.min(POWER_METER_W, width - bareW(r.label, r.value) - 1)) : 0
 }
 
 // The form a readout takes beside the suit in `width` cells, the first that fits: with a
@@ -112,17 +125,11 @@ export function readoutMeterW(r: Readout, width: number): number {
 // alone; without, the full label, then the short. Else the value alone, never cut.
 export function sideReadout(r: Readout, width: number): { label: string; meterW: number } {
   const short = r.short ?? r.label
-  const forms: [string, boolean][] = r.meter ? [[r.label, true], [short, true], [short, false]] : [[r.label, false], [short, false]]
-  for (const [label, meter] of forms) {
-    const bare = (label === '' ? 0 : cellWidth(label) + 1) + cellWidth(r.value)
-    if (meter) {
-      const meterW = Math.min(POWER_METER_W, width - bare - 1)
-      if (meterW >= SIDE_METER_MIN_W) return { label, meterW }
-    } else if (bare <= width) {
-      return { label, meterW: 0 }
-    }
+  for (const label of [r.label, short]) {
+    const meterW = readoutMeterW({ ...r, label }, width)
+    if (r.meter ? meterW >= SIDE_METER_MIN_W : bareW(label, r.value) <= width) return { label, meterW }
   }
-  return { label: '', meterW: 0 }
+  return { label: r.meter && bareW(short, r.value) <= width ? short : '', meterW: 0 }
 }
 
 const powerTone = (pct: number): Readout['tone'] => (pct >= 80 ? 'error' : pct >= 50 ? 'bright' : 'primary')
@@ -139,12 +146,8 @@ export function standbyReadouts(input: {
   lastAgoMs?: number
 }): { left: Readout[]; right: Readout[] } {
   const left: Readout[] = []
-  const q = input.quota
-  if (q?.fiveHour) {
-    left.push({ label: 'POWER 5H', short: '5H', value: `${Math.round(q.fiveHour.usedPct)}%`, tone: powerTone(q.fiveHour.usedPct), meter: { pct: q.fiveHour.usedPct / 100 } })
-  }
-  if (q?.sevenDay) {
-    left.push({ label: 'POWER 7D', short: '7D', value: `${Math.round(q.sevenDay.usedPct)}%`, tone: powerTone(q.sevenDay.usedPct), meter: { pct: q.sevenDay.usedPct / 100 } })
+  for (const [name, w] of [['5H', input.quota?.fiveHour], ['7D', input.quota?.sevenDay]] as const) {
+    if (w) left.push({ label: `POWER ${name}`, short: name, value: `${Math.round(w.usedPct)}%`, tone: powerTone(w.usedPct), meter: { pct: w.usedPct / 100 } })
   }
   left.push({ label: 'CREW', short: '', value: fmtUsd(input.crewCost), tone: 'primary' })
   left.push({ label: 'UPTIME', short: 'UP', value: input.uptimeMs === undefined ? '--' : fmtUptime(input.uptimeMs), tone: 'primary' })
@@ -184,64 +187,29 @@ const CHARGE_FLASH_MIX = 0.25
 // the frames a charging palm takes from accent to bright
 const CHARGE_RAMP_FRAMES = 4
 
-// A pixel of the suit: a code below, or a color of its own.
-// R G D the suit's red, gold and mouth plate; E Y the eyes and their glint; C K the arc
-// reactor and its glint; A plain accent; H a palm; P a palm firing.
-const PX_COLOR: Record<string, string> = {
-  R: THEME.suitRed,
-  G: THEME.suitGold,
-  D: THEME.muted,
-  E: THEME.accent,
-  Y: THEME.bright,
-  C: THEME.accent,
-  K: THEME.bright,
-  A: THEME.accent,
-  H: THEME.accent,
-  P: THEME.bright,
-}
-
-type Sprite = Map<number, string>
+// A pixel on the art's grid: its row, its column, and its code or a color of its own.
 type Px = [number, number, string]
 
-const key = (r: number, c: number) => r * 64 + c
-const rc = (k: number): [number, number] => [Math.floor(k / 64), k % 64]
+// the raised or outstretched right arm leaves these pixels
+const inRightArm = (r: number, c: number) => r >= 19 && r <= 21 && c >= (r === 19 ? 20 : 19)
 
-// the palms, art row 21, two pixels at each side
-const HANDS = new Set([key(21, 3), key(21, 4), key(21, 19), key(21, 20)])
-const RIGHT_ARM = new Set([key(19, 20), key(20, 19), key(20, 20), key(21, 19), key(21, 20)])
+// The art's letters as codes: a glint is the eyes' or the reactor's, and in row 21 the ice
+// blue is a palm at each side and plain accent in the middle.
+const codeOf = (ch: string, r: number, c: number): string => {
+  if (ch === 'W') return r < 15 ? 'Y' : 'K'
+  if (ch === 'C' && r === 21) return c < 5 || c > 18 ? 'H' : 'A'
+  return ch
+}
 
-function buildBase(): Sprite {
-  const base: Sprite = new Map()
-  SUIT_ART.forEach((row, r) => {
-    const left = Math.floor((SUIT_COLS - row.length) / 2)
-    ;[...row].forEach((ch, i) => {
-      const c = left + i
-      if (ch === '.') return
-      const k = key(r, c)
-      const code =
-        (ch === 'E' || ch === 'W') && r < 15
-          ? ch === 'E' ? 'E' : 'Y'
-          : (ch === 'C' || ch === 'W') && r >= 18 && r <= 20
-            ? ch === 'C' ? 'C' : 'K'
-            : HANDS.has(k)
-              ? 'H'
-              : ch === 'C'
-                ? 'A'
-                : ch
-      base.set(k, code)
-    })
+// the suit at rest: its body, and its right arm
+const BODY: Px[] = []
+const RIGHT_ARM: Px[] = []
+SUIT_ART.forEach((row, r) => {
+  ;[...row].forEach((ch, i) => {
+    const c = artLeft(row) + i
+    if (ch !== '.') (inRightArm(r, c) ? RIGHT_ARM : BODY).push([r, c, codeOf(ch, r, c)])
   })
-  return base
-}
-
-const BASE = buildBase()
-
-const withoutRightArm = (): Sprite => new Map([...BASE].filter(([k]) => !RIGHT_ARM.has(k)))
-
-const put = (sprite: Sprite, cells: readonly Px[]): Sprite => {
-  for (const [r, c, v] of cells) sprite.set(key(r, c), v)
-  return sprite
-}
+})
 
 const WAVE_NEAR: Px[] = [
   [18, 20, 'G'], [18, 21, 'G'], [17, 21, 'R'], [17, 22, 'R'], [16, 22, 'R'], [16, 23, 'R'],
@@ -260,25 +228,26 @@ const REPULSOR_ARM: Px[] = [
   [18, 23, 'P'], [19, 23, 'P'],
 ]
 const FOOT_CENTERS = [8, 15]
+// a ring of glow round each palm, where the suit is not
+const PALM_GLOW: Px[] = [
+  [20, 2, 'A'], [21, 2, 'A'], [22, 2, 'A'], [22, 3, 'A'], [22, 4, 'A'], [22, 5, 'A'], [21, 5, 'A'],
+  [20, 21, 'A'], [21, 21, 'A'], [22, 21, 'A'], [22, 20, 'A'], [22, 19, 'A'], [22, 18, 'A'], [21, 18, 'A'],
+]
 
 const ticksOf = (ms: number) => Math.max(1, Math.round(ms / SUIT_TICK_MS))
 
 // 0 to 1 and back over a phase of 0 to 1
 const tri = (phase: number) => 1 - Math.abs(2 * phase - 1)
 
-// A pose's pixels at its frame `t`: the sprite, how far it is lifted and what it fires.
-type Shot = { sprite: Sprite; dy: number; beam: Map<number, string> }
+// A pose at its frame `t`: the codes it recolors, what it draws over the suit, whether that
+// is in place of the right arm, how far it is moved down, and whether the whole suit is lit.
+type Shot = { tint?: Record<string, string>; over?: Px[]; armless?: boolean; dy?: number; lit?: boolean }
 
 // standing by `ms` into its breath, the eyes gold when `blink`
 function standbyAt(ms: number, busy: boolean, blink: boolean): Shot {
-  const sprite: Sprite = new Map(BASE)
   const breath = busy ? BREATH_BUSY_MS : BREATH_MS
   const reactor = mix(THEME.accent, THEME.bright, tri((ms % breath) / breath))
-  for (const [k, v] of sprite) {
-    if (v === 'C' || v === 'K') sprite.set(k, reactor)
-    else if (blink && (v === 'E' || v === 'Y')) sprite.set(k, 'G')
-  }
-  return { sprite, dy: 0, beam: new Map() }
+  return { tint: { C: reactor, K: reactor, ...(blink ? { E: THEME.suitGold, Y: THEME.suitGold } : {}) } }
 }
 
 function standby(t: number, busy: boolean): Shot {
@@ -292,63 +261,38 @@ function resting(now: number, busy: boolean): Shot {
 }
 
 function wave(t: number): Shot {
-  return { sprite: put(withoutRightArm(), Math.floor(t / 2) % 2 === 0 ? WAVE_NEAR : WAVE_FAR), dy: 0, beam: new Map() }
+  return { armless: true, over: Math.floor(t / 2) % 2 === 0 ? WAVE_NEAR : WAVE_FAR }
 }
 
 function hover(t: number): Shot {
-  const sprite: Sprite = new Map(BASE)
   const flame = [THEME.bright, THEME.accent, THEME.suitGold]
-  for (const cx of FOOT_CENTERS) {
-    const shape: [number, number[]][] = [
-      [27, [-1, 0, 1]],
-      [28, t % 2 === 1 ? [-1, 0, 1] : [0]],
-      [29, [0]],
-    ]
-    shape.forEach(([r, offs], i) => {
-      for (const d of offs) sprite.set(key(r, cx + d), flame[(i + t) % 3] ?? THEME.bright)
-    })
-  }
-  return { sprite, dy: -(Math.floor(t / 2) % 2), beam: new Map() }
+  const rows = [[-1, 0, 1], t % 2 === 1 ? [-1, 0, 1] : [0], [0]]
+  const over = FOOT_CENTERS.flatMap(cx =>
+    rows.flatMap((offs, i) => offs.map((d): Px => [27 + i, cx + d, flame[(i + t) % 3] ?? THEME.bright])),
+  )
+  return { over, dy: -(Math.floor(t / 2) % 2) }
 }
 
 function repulsor(t: number): Shot {
   const n = ticksOf(REPULSOR_MS)
-  const stage = Math.min(3, Math.floor((t * 4) / n))
   // the beam from the palm to the canvas's right edge, never past it
   const reach = SUIT_CANVAS_COLS - (OX + SUIT_COLS)
-  const length = [1, 2, reach, reach][stage] ?? reach
-  const flash = t === n - 1
-  const beam = new Map<number, string>()
-  for (let i = 0; i < length; i += 1) {
-    const c = SUIT_COLS + i
-    beam.set(key(17, c), flash ? THEME.bright : THEME.accent)
-    beam.set(key(18, c), THEME.bright)
-    beam.set(key(19, c), THEME.bright)
-    beam.set(key(20, c), flash ? THEME.bright : THEME.accent)
-  }
-  return { sprite: put(withoutRightArm(), REPULSOR_ARM), dy: 0, beam }
+  const length = [1, 2][Math.floor((t * 4) / n)] ?? reach
+  const edge = t === n - 1 ? THEME.bright : THEME.accent
+  const beam = Array.from({ length }, (_, i) => SUIT_COLS + i).flatMap((c): Px[] => [
+    [17, c, edge], [18, c, THEME.bright], [19, c, THEME.bright], [20, c, edge],
+  ])
+  return { armless: true, over: [...REPULSOR_ARM, ...beam] }
 }
 
+// the palms take CHARGE_RAMP_FRAMES to light, then glow a pixel larger
 function charge(t: number): Shot {
-  const sprite: Sprite = new Map(BASE)
   const palm = mix(THEME.accent, THEME.bright, Math.min(1, t / (CHARGE_RAMP_FRAMES - 1)))
-  for (const [k, v] of sprite) {
-    if (v === 'C' || v === 'K') sprite.set(k, THEME.bright)
-    else if (HANDS.has(k)) sprite.set(k, palm)
+  return {
+    tint: { C: THEME.bright, K: THEME.bright, H: palm },
+    over: t >= CHARGE_RAMP_FRAMES - 1 ? PALM_GLOW : [],
+    lit: t === ticksOf(CHARGE_MS) - 1,
   }
-  // fully lit, each palm a pixel larger: a ring of glow where the suit is not
-  if (t >= CHARGE_RAMP_FRAMES - 1) {
-    for (const h of HANDS) {
-      const [r, c] = rc(h)
-      for (let dr = -1; dr <= 1; dr += 1) {
-        for (let dc = -1; dc <= 1; dc += 1) {
-          const k = key(r + dr, c + dc)
-          if (!sprite.has(k)) sprite.set(k, THEME.accent)
-        }
-      }
-    }
-  }
-  return { sprite, dy: 0, beam: new Map() }
 }
 
 const POSES: { pose: Pose; ms: number; shot: (t: number, busy: boolean) => Shot }[] = [
@@ -358,18 +302,8 @@ const POSES: { pose: Pose; ms: number; shot: (t: number, busy: boolean) => Shot 
   { pose: 'REPULSOR', ms: REPULSOR_MS, shot: repulsor },
   { pose: 'CHARGE', ms: CHARGE_MS, shot: charge },
 ]
-const CYCLE = POSES.reduce((n, p) => n + ticksOf(p.ms), 0)
-
-// the pose at frame `f` of the cycle, and the frame within it
-function poseAt(f: number): { i: number; t: number } {
-  let t = ((f % CYCLE) + CYCLE) % CYCLE
-  for (let i = 0; i < POSES.length; i += 1) {
-    const n = ticksOf(POSES[i]?.ms ?? 0)
-    if (t < n) return { i, t }
-    t -= n
-  }
-  return { i: 0, t: 0 }
-}
+// the poses in turn, frame by frame: each frame's pose, and `t` the frame within it
+const CYCLE = POSES.flatMap(({ pose, ms, shot }) => Array.from({ length: ticksOf(ms) }, (_, t) => ({ pose, shot, t })))
 
 // Whether the suit rests: SUIT_REST_AFTER_MS since the latest stir, an event's end, a crew
 // member deployed or the session's start; never while the main loop has a call out, nor
@@ -384,54 +318,48 @@ export function crewDeployed(now: number, deployedAt: number | undefined): boole
   return deployedAt !== undefined && now >= deployedAt && now - deployedAt < CREW_SHOW_MS
 }
 
+type FrameOpts = { busy: boolean; deployedAt?: number; now: number; resting?: boolean; still?: boolean }
+
+// the held suit is one picture: drawn once
+let stillPixels: Pixels | undefined
+
 // The standby suit's pixels at frame `tick`, and its pose: what suitFrame draws as cells.
-export function framePixels(
-  tick: number,
-  opts: { busy: boolean; deployedAt?: number; now: number; resting?: boolean; still?: boolean },
-): { px: Pixels; pose: Pose } {
-  const f = Number.isFinite(tick) ? Math.max(0, Math.floor(tick)) : 0
-  const { i, t } = opts.resting || opts.still ? { i: 0, t: 0 } : poseAt(f)
-  const at = POSES[i] ?? POSES[0]
-  const pose = at?.pose ?? 'STANDBY'
-  const { sprite, dy, beam } = opts.still
-    ? standbyAt(0, false, false)
-    : opts.resting
-      ? resting(opts.now, opts.busy)
-      : at
-        ? at.shot(t, opts.busy)
-        : standby(t, opts.busy)
-  const since = opts.deployedAt === undefined || opts.still ? -1 : opts.now - opts.deployedAt
+export function framePixels(tick: number, opts: FrameOpts): { px: Pixels; pose: Pose } {
+  if (opts.still) {
+    stillPixels ??= drawShot(standbyAt(0, false, false), false)
+    return { px: stillPixels, pose: 'STANDBY' }
+  }
+  const since = opts.deployedAt === undefined ? -1 : opts.now - opts.deployedAt
   const flash = since >= 0 && since < CREW_FLASH_FRAMES * SUIT_TICK_MS
-  const lit = pose === 'CHARGE' && t === ticksOf(CHARGE_MS) - 1
+  if (opts.resting) return { px: drawShot(resting(opts.now, opts.busy), flash), pose: 'STANDBY' }
+  const f = Number.isFinite(tick) ? Math.max(0, Math.floor(tick)) : 0
+  const at = CYCLE[f % CYCLE.length]
+  const px = drawShot(at ? at.shot(at.t, opts.busy) : {}, flash)
+  const y = f % CANVAS_PX
+  px[y] = (px[y] ?? []).map(color => (color === undefined ? undefined : mix(color, THEME.bright, SCAN_MIX)))
+  return { px, pose: at?.pose ?? 'STANDBY' }
+}
+
+// A shot on the canvas; `flash`: the eyes, unless they blink, and the palms bright.
+function drawShot(shot: Shot, flash: boolean): Pixels {
+  const colors: Record<string, string> = { ...PX_COLOR, ...(flash ? { E: THEME.bright, Y: THEME.bright } : {}), ...shot.tint }
+  if (flash) colors['H'] = THEME.bright
+  if (shot.lit) for (const [code, color] of Object.entries(colors)) colors[code] = mix(color, THEME.bright, CHARGE_FLASH_MIX)
   const px: Pixels = Array.from({ length: CANVAS_PX }, () => Array<string | undefined>(SUIT_CANVAS_COLS).fill(undefined))
-  const plot = (y: number, x: number, color: string) => {
-    const row = px[y]
-    if (row && x >= 0 && x < SUIT_CANVAS_COLS) row[x] = color
+  for (const part of [BODY, shot.armless ? [] : RIGHT_ARM, shot.over ?? []]) {
+    for (const [r, c, v] of part) {
+      const row = px[r + OY + (shot.dy ?? 0)]
+      if (row) row[c + OX] = colors[v] ?? v
+    }
   }
-  for (const [k, v] of sprite) {
-    const [r, c] = rc(k)
-    const color =
-      flash && (v === 'E' || v === 'Y' || v === 'H' || v === 'P' || HANDS.has(k)) ? THEME.bright : (PX_COLOR[v] ?? v)
-    plot(r + OY + dy, c + OX, lit ? mix(color, THEME.bright, CHARGE_FLASH_MIX) : color)
-  }
-  for (const [k, color] of beam) {
-    const [r, c] = rc(k)
-    plot(r + OY, c + OX, color)
-  }
-  const scan = opts.resting || opts.still ? undefined : px[f % CANVAS_PX]
-  if (scan) scan.forEach((color, x) => (scan[x] = color === undefined ? undefined : mix(color, THEME.bright, SCAN_MIX)))
-  return { px, pose }
+  return px
 }
 
 // The standby suit at frame `tick`: the poses in turn, the scan line a pixel row lower each
 // frame, the eyes and palms flashing just after a spawn; `resting`, standing by with no scan
 // line whatever the tick; `still`, standing by at the start of its breath whatever the tick,
 // the times or a spawn. Nothing but the tick and the times decide it.
-export function suitFrame(
-  tick: number,
-  opts: { busy: boolean; deployedAt?: number; now: number; resting?: boolean; still?: boolean },
-): { cells: Cell[][]; pose: Pose } {
+export function suitFrame(tick: number, opts: FrameOpts): { cells: Cell[][]; pose: Pose } {
   const { px, pose } = framePixels(tick, opts)
-  const cells = pixelsToCells(px).map(row => row.map(c => (c.ch === '█' && c.fg ? { ch: '▀', fg: c.fg, bg: c.fg } : c)))
-  return { cells, pose }
+  return { cells: pixelsToCells(px, true), pose }
 }
