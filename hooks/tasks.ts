@@ -447,6 +447,14 @@ export function endTurn(board: JarvisTaskBoard, turnId: string, reason: string, 
   })
 }
 
+// The process that ran the board's turns is gone (a resume): no request runs, one that did waits.
+export const dropTurns = (board: JarvisTaskBoard): JarvisTaskBoard =>
+  mapItems(board, i => {
+    if (!isRequest(i) || (i.turnId === undefined && i.status !== 'in_progress')) return i
+    const { turnId: _t, ...rest } = i
+    return i.status === 'in_progress' ? stamped(rest, 'pending', undefined) : rest
+  })
+
 // The request being worked on: the newest request item running by its own status that a
 // main-loop turn runs (not one typed over it), else the newest running by its own status.
 export function currentRequest(board: JarvisTaskBoard): JarvisTaskItem | undefined {

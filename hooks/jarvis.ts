@@ -325,12 +325,16 @@ export function markStale(list: readonly JarvisAgent[], now: number, exemptWaiti
   const lost = (a: JarvisAgent) =>
     a.status === 'running' && (a.waiting !== true || !exemptWaiting) && now - a.lastSeenAt > STALE_MS
   if (!list.some(lost)) return list
-  return list.map(a => {
-    if (!lost(a)) return a
-    const { waiting: _w, revived: _r, ...rest } = a
-    return { ...rest, status: 'stale' as const, tool: '' }
-  })
+  return list.map(a => (lost(a) ? asLost(a) : a))
 }
+
+function asLost(a: JarvisAgent): JarvisAgent {
+  const { waiting: _w, revived: _r, ...rest } = a
+  return { ...rest, status: 'stale', tool: '' }
+}
+
+// The process that ran them is gone (a resume): every running subagent is lost.
+export const loseRunning = (list: readonly JarvisAgent[]): JarvisAgent[] => list.map(a => (a.status === 'running' ? asLost(a) : a))
 
 // How often the engine's own view of the agents is checked: while one waits, and for a
 // minute after one finished (it may be waiting on work of its own).

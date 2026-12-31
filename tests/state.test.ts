@@ -1,13 +1,14 @@
 import { expect, test } from 'claude-code/testing'
 
 import { register } from '../hooks/register'
-import { change, changed, createHeld, hydrate } from '../hooks/state'
+import { change, changed, createHeld, hydrate, rehydrate } from '../hooks/state'
 import type { JarvisAgent, JarvisEvent, JarvisTaskBoard } from '../types'
 
 // The state as the engine keeps it: a write with a version that no longer stands is not made.
 const host = () => {
   const kept = new Map<string, { value: unknown; version: number }>()
   const fails = { reads: 0, writes: 0 }
+  const lasting = new Map<string, string | undefined>()
   const $ = {
     state: {
       get: async (ref: { key: string }) => {
@@ -17,7 +18,9 @@ const host = () => {
         }
         return kept.get(ref.key) ?? { value: undefined, version: 0 }
       },
-      set: async (ref: { key: string }, value: unknown, options: { ifVersion?: number } = {}) => {
+      set: async (ref: { key: string }, value: unknown, options: { ifVersion?: number; lasts?: string } = {}) => {
+        // the engine refuses a kept value past this size
+        if (options.lasts !== undefined && JSON.stringify(value).length > 100_000) throw new Error('kept value too large')
         if (fails.writes > 0) {
           fails.writes--
           throw new Error('write refused')
@@ -25,12 +28,13 @@ const host = () => {
         const version = kept.get(ref.key)?.version ?? 0
         if (options.ifVersion !== undefined && options.ifVersion !== version) return { isSet: false, version }
         kept.set(ref.key, { value, version: version + 1 })
+        lasting.set(ref.key, options.lasts)
         return { isSet: true, version: version + 1 }
       },
     },
   } as never
   const descs = () => ((kept.get('events')?.value ?? []) as JarvisEvent[]).map(e => e.desc)
-  return { $, kept, fails, descs }
+  return { $, kept, lasting, fails, descs }
 }
 const ev = (desc: string): JarvisEvent => ({ ts: 1, actor: 'main', source: 'main', isMain: true, tool: 'Read', desc, ms: 1, ok: true })
 const adds = (desc: string) => (list: JarvisEvent[]) => [...list, ev(desc)]
@@ -134,4 +138,26 @@ test('the hooks of a new copy act on the item and the subagent the old copy adde
   await next('turn.complete', { agentId: 'a1', answer: 'ok', durationMs: 5, reason: 'answer', turnId: 't' })
   expect((kept.get('tasks')?.value as JarvisTaskBoard).items.map(i => i.status)).toEqual(['completed'])
   expect((kept.get('agents')?.value as JarvisAgent[]).map(a => a.status)).toEqual(['done'])
+})
+
+test('a value too large to last with the transcript is still written, and lasts again once it fits', async () => {
+  const { $, lasting, descs } = host()
+  const held = createHeld()
+  await hydrate($, held)
+  await changed($, held, 'events', adds('x'.repeat(100_001)))
+  expect(descs()).toHaveLength(1)
+  expect(lasting.get('events')).toBeUndefined()
+  await changed($, held, 'events', () => [ev('small')])
+  expect(descs()).toEqual(['small'])
+  expect(lasting.get('events')).toBe('transcript')
+})
+
+test('a conversation swapped for another: memory drops what the engine has emptied', async () => {
+  const { $, kept } = host()
+  const held = createHeld()
+  await hydrate($, held)
+  await changed($, held, 'events', adds('the old conversation'))
+  kept.clear()
+  await rehydrate($, held)
+  expect(held.events).toEqual([])
 })

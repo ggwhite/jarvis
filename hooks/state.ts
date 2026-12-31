@@ -1,7 +1,7 @@
-import { atom, read } from 'claude-code'
+import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { JarvisTaskBoard, JarvisUi } from '../types'
+import type { JarvisChange, JarvisTaskBoard, JarvisUi } from '../types'
 import { quiet } from './host'
 import { EMPTY_BOARD, dropEmptyTopics } from './tasks'
 
@@ -9,6 +9,10 @@ import { EMPTY_BOARD, dropEmptyTopics } from './tasks'
 // nothing. A change is made in memory at once and then written, only over what memory last saw
 // there. Another copy of this module may have written since (a hot reload leaves the old one's
 // calls to end): the change is then made again on what it left, so neither loses the other's.
+//
+// What the pane shows lasts with the transcript: on a resume, a fork or a rewind the engine empties
+// the state and writes the kept values back itself (`restored`). The calls in flight and what the
+// pane is turned to belong to the process and start anew.
 
 const AGENTS = { plugin: 'jarvis', key: 'agents' } as const
 const MAIN = { plugin: 'jarvis', key: 'main' } as const
@@ -25,6 +29,7 @@ const inflight = atom(INFLIGHT, [])
 const ui = atom(UI, { page: 'now', agentId: '', paused: false, pausedTotal: 0, paneId: '' })
 const eventTotal = atom(EVENT_TOTAL, 0)
 const tasks = atom(TASKS, EMPTY_BOARD)
+const changes = atom({ plugin: 'jarvis', key: 'changes' } as const, [] as JarvisChange[])
 type State = Pick<EngineInterface, 'state'>
 
 const INITIAL = {
@@ -69,6 +74,10 @@ export function readBoard($: State): Promise<JarvisTaskBoard> {
   return read($, tasks)
 }
 
+export function readChanges($: State): Promise<JarvisChange[]> {
+  return read($, changes)
+}
+
 // Reads back what the session already holds, once; every hook that uses it waits for this first.
 // A read that fails is tried again by the next hook.
 export function hydrate($: State, held: Held): Promise<void> {
@@ -78,6 +87,20 @@ export function hydrate($: State, held: Held): Promise<void> {
     else held.loading = undefined
   })()
   return held.loading
+}
+
+// Reads the state again for a conversation that took another's place: the engine has emptied it.
+export function rehydrate($: State, held: Held): Promise<void> {
+  held.loading = undefined
+  return hydrate($, held)
+}
+
+// The engine wrote a kept value back: memory takes it.
+export async function restored($: State, held: Held, key: string): Promise<void> {
+  const known = KEYS.find(k => k === key)
+  if (known === undefined) return
+  const { value } = await look($, held, known)
+  if (held.writing[known] === undefined) Object.assign(held, { [known]: value })
 }
 
 // What the state holds under `key` now.
@@ -108,23 +131,47 @@ function stored($: State, key: Key): Promise<{ value?: unknown; version: number 
   }
 }
 
+// the engine refuses a kept value whose JSON is longer than this
+const KEPT_MAX = 100_000
+const tooLarge = (value: unknown): boolean => JSON.stringify(value).length > KEPT_MAX
+
+// Writes a value to last with the transcript; one too large for that, for this process alone.
+async function lasting<T>(value: unknown, keep: () => Promise<T>, plain: () => Promise<T>): Promise<T> {
+  try {
+    return await keep()
+  } catch (err) {
+    if (!tooLarge(value)) throw err
+    return plain()
+  }
+}
+
 function store($: State, key: Key, next: unknown, ifVersion: number): Promise<{ isSet: boolean; version: number }> {
   const value = next as never
   switch (key) {
     case 'agents':
-      return $.state.set(AGENTS, value, { ifVersion })
+      return lasting(value, () => $.state.set(AGENTS, value, { ifVersion, lasts: 'transcript' }), () => $.state.set(AGENTS, value, { ifVersion }))
     case 'main':
-      return $.state.set(MAIN, value, { ifVersion })
+      return lasting(value, () => $.state.set(MAIN, value, { ifVersion, lasts: 'transcript' }), () => $.state.set(MAIN, value, { ifVersion }))
     case 'events':
-      return $.state.set(EVENTS, value, { ifVersion })
+      return lasting(value, () => $.state.set(EVENTS, value, { ifVersion, lasts: 'transcript' }), () => $.state.set(EVENTS, value, { ifVersion }))
     case 'inflight':
       return $.state.set(INFLIGHT, value, { ifVersion })
     case 'ui':
       return $.state.set(UI, value, { ifVersion })
     case 'eventTotal':
-      return $.state.set(EVENT_TOTAL, value, { ifVersion })
+      return $.state.set(EVENT_TOTAL, value, { ifVersion, lasts: 'transcript' })
     case 'tasks':
-      return $.state.set(TASKS, value, { ifVersion })
+      return lasting(value, () => $.state.set(TASKS, value, { ifVersion, lasts: 'transcript' }), () => $.state.set(TASKS, value, { ifVersion }))
+  }
+}
+
+// The same for the changed files, which memory does not hold.
+export async function updateChanges($: State, f: (list: JarvisChange[]) => JarvisChange[]): Promise<void> {
+  try {
+    await update($, changes, f, { lasts: 'transcript' })
+  } catch (err) {
+    if (!tooLarge(f(await read($, changes)))) throw err
+    await update($, changes, f)
   }
 }
 

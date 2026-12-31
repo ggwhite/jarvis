@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderElement } from 'claude-code'
 
-import type { FleetQuota, JarvisAgent, JarvisChange, JarvisUi } from '../types'
+import type { FleetQuota, JarvisAgent, JarvisUi } from '../types'
 
 import { CREATED, UNKNOWN, editOf, noteChange, repoOf, worktreeOf } from './changes'
 import type { ChangeMode, EditSeen, Worktree } from './changes'
@@ -56,7 +56,8 @@ import { ledgerDir } from './ledger'
 import { LESSON_TOOL, LESSON_TOOL_SPEC } from './lessons'
 import type { LessonOp, LessonsView } from './lessonsView'
 import type { RepoView } from './repoViews'
-import { change, changed, createHeld, hydrate, patched, readBoard, readHeld, updateBoard } from './state'
+import { KEPT_KEYS, settled } from './restore'
+import { change, changed, createHeld, hydrate, patched, readBoard, readChanges, readHeld, rehydrate, restored, updateBoard, updateChanges } from './state'
 import { SUIT_REST_TICK_MS } from './suit'
 import {
   CLASSIFY_SYSTEM,
@@ -121,7 +122,6 @@ const fleet = atom({ plugin: 'jarvis', key: 'fleet' } as const, EMPTY_FLEET)
 const fleetCursor = atom({ plugin: 'jarvis', key: 'fleetCursor' } as const, {})
 const standbyQuota = atom({ plugin: 'jarvis', key: 'standbyQuota' } as const, null as FleetQuota | null)
 const suit = atom({ plugin: 'jarvis', key: 'suit' } as const, { n: 0 })
-const changes = atom({ plugin: 'jarvis', key: 'changes' } as const, [] as JarvisChange[])
 
 type Input = Record<string, unknown>
 type Clock = Pick<EngineInterface, 'clock'>
@@ -146,7 +146,7 @@ async function askSmall($: Pick<EngineInterface, 'model'>, system: string, promp
 // A file's `orig` the first time an edit to it is seen: the record's own when it already
 // has one, else its content before cached under `cacheDir`.
 async function firstOrig($: Pick<EngineInterface, 'fs' | 'process' | 'state'>, seen: EditSeen, cacheDir: string): Promise<string> {
-  const had = (await quiet(() => read($, changes)))?.find(c => c.path === seen.path)?.orig
+  const had = (await quiet(() => readChanges($)))?.find(c => c.path === seen.path)?.orig
   if (had !== undefined) return had
   if (seen.created) return CREATED
   if (seen.original === null || cacheDir === '') return UNKNOWN
@@ -482,7 +482,7 @@ async function recordChange(
   const repo = await repoOf(io, seen.path, s.repoCache)
   if (repo !== null && !s.worktrees.has(repo)) s.worktrees.set(repo, (await worktreeOf(io, repo)) ?? null)
   const worktree = repo === null ? undefined : (s.worktrees.get(repo) ?? undefined)
-  await update($, changes, l => noteChange(l, { path: seen.path, repo, actor, orig, ...(worktree && { worktree }) }))
+  await updateChanges($, l => noteChange(l, { path: seen.path, repo, actor, orig, ...(worktree && { worktree }) }))
 }
 
 // A subagent's tool call: the agent listed when its spawn was not seen (asked of the engine
@@ -754,18 +754,31 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // a new, cleared or resumed session starts the changes page empty; a compaction keeps it
+  // The engine writes back what the conversation it resumes, forks or rewinds to had kept.
+  on('state.set', { plugin: 'jarvis', key: [...KEPT_KEYS] }, async ($, e, next) => {
+    if (next.origin.plugin !== 'engine') return next(e)
+    const value = await settled($, e.key, e.value)
+    if (value === undefined) return { deny: 'not a value of jarvis' }
+    const out = await next({ ...e, value } as typeof e)
+    await quiet(() => restored($, s, e.key))
+    return out
+  })
+
+  // A new or cleared session starts with an empty board and changes page; a resumed or forked one
+  // with its own, which the engine writes back before or after this. A compaction keeps everything.
   on('classic.SessionStart', async ($, e, next) => {
-    if (e.source !== 'startup' && e.source !== 'clear' && e.source !== 'resume') return next(e)
-    await hydrate($, s)
+    if (e.source === 'compact') return next(e)
+    await rehydrate($, s)
     s.repoCache.clear()
     s.origs.clear()
     s.worktrees.clear()
     resetGitPages(s.git)
     s.asks.clear()
     s.lastAsk = undefined
-    await quiet(() => updateBoard($, s, () => EMPTY_BOARD))
-    await quiet(() => update($, changes, () => []))
+    if (e.source === 'startup' || e.source === 'clear') {
+      await quiet(() => updateBoard($, s, () => EMPTY_BOARD))
+      await quiet(() => updateChanges($, () => []))
+    }
     // the commit tree, commit diff and stash diff pages go back to the repo list, as a diff page
     // does; the branches' gone and 只在遠端 groups fold; the 任務 page forgets its fold choices
     // and goes back to its top, as any page under the pinned bars does
@@ -1048,7 +1061,7 @@ export const register: Register = on => {
 
     const setUi = setUiOf($, s)
     const mode: ChangeMode = shown.changesMode ?? 'session'
-    const changed = page === 'changes' || page === 'changeDiff' ? await read($, changes) : undefined
+    const changed = page === 'changes' || page === 'changeDiff' ? await readChanges($) : undefined
     const commits: CommitsCtx = {
       cwdName: commitRepoName(s.names.cwd, s.names.cwd, s.names.home),
       now,

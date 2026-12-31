@@ -1225,12 +1225,14 @@ describe('task board tool', () => {
     await mirrorNothing($)
   })
 
-  test('a new, cleared or resumed session empties the board; a compaction keeps it', async ($, on) => {
+  test('a new or cleared session empties the board; a compaction or a resume keeps it', async ($, on) => {
     world(on)
-    for (const source of ['startup', 'clear', 'resume']) {
+    for (const source of ['startup', 'clear']) {
       await task($, { op: 'add', item: 'A' })
-      await $.classic.SessionStart({ source: 'compact' } as never)
-      expect(await boardOf($)).toContain('[ ] 1 A')
+      for (const keeps of ['compact', 'resume', 'fork']) {
+        await $.classic.SessionStart({ source: keeps } as never)
+        expect(await boardOf($)).toContain('[ ] 1 A')
+      }
       await $.classic.SessionStart({ source } as never)
       expect(await boardOf($)).toBe('任務看板是空的。')
     }
